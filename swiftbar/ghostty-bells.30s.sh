@@ -314,74 +314,18 @@ _emit_dashboard_entry() {
     printf 'Open dashboard | sfimage=chart.line.uptrend.xyaxis shell="%s" param1="start" terminal=false refresh=true\n' "$script"
   fi
 }
-
-# Count subagent transcripts for session $1 with a jsonl mtime within the
-# last CCG_AGENTS_FRESH_SEC seconds. Mirrors _count_live_agents in
-# tab-title.sh — background Agent/Task/Workflow runs live in-process with no
-# child PID to check, so freshness of the on-disk transcript is the only
-# externally-visible liveness signal. Skips a fresh transcript whose agent
-# already fired SubagentStop (stopped-agent record, see _agent_stopped) so the
-# menubar doesn't show a phantom ☕️ for up to CCG_AGENTS_FRESH_SEC after the
-# agent stopped.
-_count_live_agents() {
-  local sid="$1" fresh="${CCG_AGENTS_FRESH_SEC:-60}" n=0 f age
-  local now projects_dir
-  now=$(date +%s)
-  projects_dir="${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"
-  for f in "$projects_dir"/*/"$sid"/subagents/*.jsonl; do
-    [ -f "$f" ] || continue
-    age=$(( now - $(stat -f %m "$f" 2>/dev/null || echo 0) ))
-    [ "$age" -le "$fresh" ] || continue
-    _agent_stopped "$sid" "$f" && continue
-    n=$((n + 1))
-  done
-  echo "$((n + $(_count_live_workflows "$sid")))"
-}
-
-# In-flight Workflow runs (run dir present, result file not yet written,
-# touched within CCG_WORKFLOW_STALE_SEC). Duplicated from tab-title.sh's
-# _count_live_workflows — keep in sync; full rationale there.
-_count_live_workflows() {
-  local sid="$1" stale="${CCG_WORKFLOW_STALE_SEC:-1800}" n=0 d newest now
-  now=$(date +%s)
-  for d in "${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"/*/"$sid"/subagents/workflows/wf_*; do
-    [ -d "$d" ] || continue
-    [ -f "${d%/subagents/workflows/*}/workflows/${d##*/}.json" ] && continue
-    newest=$(stat -f %m "$d"/* 2>/dev/null | sort -n | tail -n1)
-    [ $((now - ${newest:-0})) -le "$stale" ] || continue
-    n=$((n + 1))
-  done
-  echo "$n"
-}
-
-# Stopped-agent record check — duplicated from tab-title.sh's _agent_stopped
-# (keep in sync; full rationale there). Self-contained rather than sourced
-# from $HOOKS_DIR, like the rest of this plugin's liveness checks.
-_agent_stopped() {
-  local sid="$1" f="$2" agent rec cur recm last
-  agent=$(basename "$f" .jsonl); agent="${agent#agent-}"
-  rec="${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}/$sid/$agent"
-  [ -f "$rec" ] || return 1
-  cur=$(stat -f %Fm "$f" 2>/dev/null)
-  recm=$(head -n1 "$rec" 2>/dev/null)
-  [ "$cur" = "$recm" ] && return 0
-  last=$(tail -n1 "$f" 2>/dev/null | jq -r 'if .type == "attachment" and .attachment.hookEvent == "SubagentStop" then "stop" else "live" end' 2>/dev/null)
-  case "$last" in
-    stop) printf '%s\n%s\n' "$cur" "$f" > "$rec" 2>/dev/null; return 0 ;;
-    live) rm -f "$rec" 2>/dev/null; return 1 ;;
-    *)    return 0 ;;
-  esac
-}
+# Shared live-state helpers (also used by tab-title.sh, sweep-bell-state.sh and notify.sh).
+# Separate from HOOKS_DIR: the validator points HOOKS_DIR at an empty dir to suppress the sweep.
+source "${GHOSTTY_LIVE_STATE_LIB:-$HOME/.claude/hooks/lib/live-state.sh}"
 
 # Returns status for a state file, or empty string if the file is not a
 # recognised session state file (e.g. stray files in the state directory).
 #
 # For status=watching, line 3 holds the claude ancestor PID. If that PID is
-# either dead or no longer owns a Claude-bash-marker child process (the
-# Monitor / run_in_background process has exited), we downgrade to idle in
-# memory so the dropdown reflects reality without waiting for the next hook
-# firing (which may be far in the future — there's no hook for "monitor
-# exited while session is still idle").
+# dead, or it has neither a Claude-bash-marker child (Monitor / run_in_background)
+# nor a live cron-job marker, we downgrade to idle in memory so the dropdown
+# reflects reality without waiting for the next hook firing (there's no hook for
+# "monitor or cron exited while session is still idle").
 #
 # For status=agents, the state file's basename IS the session_id (tab-title.sh
 # keys state files by $session_id), so we re-run _count_live_agents at render
@@ -394,11 +338,11 @@ _file_status() {
   st=$(sed -n '2p' "$f" 2>/dev/null)
   case "$st" in
     watching)
-      local cpid
+      local cpid sid
       cpid=$(sed -n '3p' "$f" 2>/dev/null | tr -d ' ')
+      sid=$(basename "$f")
       if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null && \
-         [ "$(ps -axo ppid=,command= 2>/dev/null \
-                | awk -v p="$cpid" '$1 == p && /\/tmp\/claude-[0-9a-f]+-cwd/ { n++ } END { print n+0 }')" -gt 0 ]; then
+         { [ "$(_count_live_monitors "$cpid")" -gt 0 ] || [ "$(_count_live_crons "$sid")" -gt 0 ]; }; then
         printf 'watching'
       else
         printf 'idle'

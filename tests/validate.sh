@@ -38,6 +38,7 @@ if [ -n "$PROJECT_DIR" ]; then
   PROJECT_DIR="$(cd "$PROJECT_DIR" 2>/dev/null && pwd)" || { printf 'Error: directory not found: %s\n' "$PROJECT_DIR" >&2; exit 1; }
   HOOKS_DIR="$PROJECT_DIR/hooks"
   export GHOSTTY_HOOKS_DIR="$HOOKS_DIR"
+  export GHOSTTY_LIVE_STATE_LIB="$HOOKS_DIR/lib/live-state.sh"
   PLUGIN_PATH="$PROJECT_DIR/swiftbar/ghostty-bells.30s.sh"
   DASHBOARD_PATH="$PROJECT_DIR/.ccg/dashboard.html"
 else
@@ -56,6 +57,7 @@ export CCG_EVENT_LOG="$TMPROOT/events.jsonl"
 export CCG_SESSION_STATE_DIR="$TMPROOT/sessions"
 export CCG_PENDING_DIR="$TMPROOT/pending"
 export CCG_STOPPED_DIR="$TMPROOT/stopped"
+export CCG_CRONS_DIR="$TMPROOT/crons"
 # Deferred "Background task completed" ping: sandboxed marker dir and a short
 # delay so the suite only waits ~1 s per check (see _bg_wait).
 export CCG_BG_NOTIFY_DIR="$TMPROOT/bgnotify"
@@ -1217,6 +1219,80 @@ export CCG_CLAUDE_PID=999999
 
 # Restore to notifs default for the remaining sections.
 : > "$BELL_CONFIG"
+
+# ---------------------------------------------------------------------------
+section "cron-job watching (session-only CronCreate markers)"
+
+# Fresh sandbox per section: no leftover markers, states, or events.
+rm -rf "$CCG_CRONS_DIR" "$CCG_SESSION_STATE_DIR" "$BELL_STATE_DIR"
+mkdir -p "$CCG_CRONS_DIR" "$CCG_SESSION_STATE_DIR" "$BELL_STATE_DIR"
+: > "$CCG_EVENT_LOG"
+printf '{"mode":"always-on"}\n' > "$BELL_CONFIG"
+CSID="cron-$$"
+
+# Run the hook with an explicit claude PID and a JSON payload on stdin.
+_cron_hook() {  # status claude_pid json
+  ( export CCG_CLAUDE_PID="$2"; printf '%s' "$3" | "$HOOKS_DIR/tab-title.sh" "$1" > /dev/null 2>&1 )
+}
+_cron_state() { sed -n '2p' "$BELL_STATE_DIR/$CSID" 2>/dev/null; }
+_cron_create() {  # job_id recurring(true|false) — payload shape as Claude Code sends it
+  printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"CronCreate","tool_input":{"cron":"7 * * * *","prompt":"p","recurring":%s},"tool_response":{"id":"%s","recurring":%s,"durable":false}}' "$CSID" "$2" "$1" "$2"
+}
+_cron_delete() {  # job_id
+  printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"CronDelete","tool_input":{"id":"%s"},"tool_response":"Cancelled job %s."}' "$CSID" "$1" "$1"
+}
+_cron_stop() { printf '{"session_id":"%s","hook_event_name":"Stop"}' "$CSID"; }
+
+# 1. CronCreate (recurring) writes a marker carrying the claude PID.
+_cron_hook working "$$" "$(_cron_create cj1 true)"
+[ "$(sed -n 1p "$CCG_CRONS_DIR/$CSID/cj1" 2>/dev/null)" = "$$" ] \
+  && ok "cron: recurring CronCreate writes marker with claude PID" \
+  || ng "cron: no marker for recurring CronCreate"
+
+# 2. Settled turn with only a cron marker → watching, with the state file written.
+_cron_hook idle "$$" "$(_cron_stop)"
+[ "$(_cron_state)" = "watching" ] && ok "cron: idle + cron marker → watching" \
+  || ng "cron: idle + cron marker not watching (got '$(_cron_state)')"
+
+# 3. One-shot (recurring:false) gets no marker.
+_cron_hook working "$$" "$(_cron_create cj2 false)"
+[ -f "$CCG_CRONS_DIR/$CSID/cj2" ] && ng "cron: one-shot got a marker" || ok "cron: one-shot CronCreate gets no marker"
+
+# 4. CronDelete removes the marker → next settled turn is idle.
+_cron_hook working "$$" "$(_cron_delete cj1)"
+[ -f "$CCG_CRONS_DIR/$CSID/cj1" ] && ng "cron: CronDelete left the marker" || ok "cron: CronDelete removes marker"
+_cron_hook idle "$$" "$(_cron_stop)"
+[ "$(_cron_state)" = "idle" ] && ok "cron: no markers → idle" || ng "cron: expected idle (got '$(_cron_state)')"
+
+# 5. Expired and dead-PID markers don't count, and are removed when read.
+mkdir -p "$CCG_CRONS_DIR/$CSID"
+printf '%s\n%s\n' "$$" 1 > "$CCG_CRONS_DIR/$CSID/expired"
+printf '%s\n%s\n' 999999 "$(( $(date +%s) + 3600 ))" > "$CCG_CRONS_DIR/$CSID/deadpid"
+_cron_hook idle "$$" "$(_cron_stop)"
+if [ "$(_cron_state)" = "idle" ] && [ ! -f "$CCG_CRONS_DIR/$CSID/expired" ] && [ ! -f "$CCG_CRONS_DIR/$CSID/deadpid" ]; then
+  ok "cron: expired and dead-PID markers ignored and pruned"
+else
+  ng "cron: expired/dead markers not ignored (state='$(_cron_state)')"
+fi
+
+# 6. Sweep corrects a stale idle to watching when a live cron marker exists.
+mkdir -p "$CCG_CRONS_DIR/$CSID"
+printf '%s\n%s\n' "$$" "$(( $(date +%s) + 3600 ))" > "$CCG_CRONS_DIR/$CSID/sweep"
+printf 'Claude Code | cron\nidle\n%s\n' "$$" > "$BELL_STATE_DIR/$CSID"
+printf 'idle\n%s\n%s\n' "$$" "1000.000" > "$CCG_SESSION_STATE_DIR/$CSID"
+"$HOOKS_DIR/sweep-bell-state.sh" > /dev/null 2>&1
+[ "$(_cron_state)" = "watching" ] && ok "sweep: stale idle + live cron marker → watching" \
+  || ng "sweep: cron-backed session not corrected (state='$(_cron_state)')"
+
+# 7. Plugin shows the cron-backed session as watching (not downgraded to idle).
+out=$(BELL_STATE_DIR="$BELL_STATE_DIR" BELL_CONFIG="$BELL_CONFIG" bash "$PLUGIN_PATH" 2>&1)
+echo "$out" | head -n1 | grep -q ':binoculars:' \
+  && ok "plugin: cron-backed session shown as watching" \
+  || ng "plugin: cron-backed session downgraded: $(echo "$out" | head -n1)"
+
+# 8. SessionEnd clears the session's markers.
+_cron_hook end "$$" "$(printf '{"session_id":"%s","hook_event_name":"SessionEnd"}' "$CSID")"
+[ -d "$CCG_CRONS_DIR/$CSID" ] && ng "cron: SessionEnd left markers" || ok "cron: SessionEnd clears markers"
 
 # ---------------------------------------------------------------------------
 section "agents-running state (idle + live background Agent/Task/Workflow)"

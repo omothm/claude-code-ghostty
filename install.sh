@@ -77,8 +77,17 @@ for src in "$REPO/hooks/"*.sh; do
     _skip "$name"
   fi
 done
+mkdir -p "$HOOKS_DIR/lib"
+for src in "$REPO/hooks/lib/"*.sh; do
+  name="lib/$(basename "$src")"
+  if _copy_if_changed "$src" "$HOOKS_DIR/$name"; then
+    _changed "$name"
+  else
+    _skip "$name"
+  fi
+done
 
-# ── 2. ~/.claude/settings.json ────────────────────────────────────────────────
+ ────────────────────────────────────────────────
 
 printf 'Settings:\n'
 mkdir -p "$(dirname "$SETTINGS")"

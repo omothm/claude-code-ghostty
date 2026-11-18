@@ -34,6 +34,9 @@ __trace() {
 }
 __trace "entry argc=$# args=[$*]"
 
+# Shared live-state helpers (also used by sweep-bell-state.sh and notify.sh).
+source "$(dirname "$0")/lib/live-state.sh"
+
 # Load config from JSON (~/.claude/.ccg/config.json).
 # Only .mode is read; icon appearance is fixed and not configurable.
 BELL_MODE="notifs"
@@ -70,6 +73,10 @@ if [ -z "$session_id" ]; then
   # guard below needs to tell them apart (only SubagentStop means the actor
   # has finished).
   hook_event=$(printf '%s' "$_stdin_json" | jq -r '.hook_event_name // empty' 2>/dev/null)
+  tool_name=$(printf '%s' "$_stdin_json" | jq -r '.tool_name // empty' 2>/dev/null)
+  tool_input_id=$(printf '%s' "$_stdin_json" | jq -r '.tool_input.id // empty' 2>/dev/null)
+  tool_recurring=$(printf '%s' "$_stdin_json" | jq -r 'if .tool_input.recurring == false then "false" else "true" end' 2>/dev/null)
+  tool_job_id=$(printf '%s' "$_stdin_json" | jq -r '.tool_response.id // empty' 2>/dev/null)
   unset _stdin_json
   __trace "session_id from stdin=$session_id agent_id=${agent_id:-<none>} hook_event=${hook_event:-<none>}"
 fi
@@ -116,173 +123,6 @@ _find_claude_pid() {
   return 1
 }
 
-# Count immediate children of $1 whose command line contains the
-# `/tmp/claude-<hex>-cwd` marker emitted by Claude Code's bash-tool wrapper.
-# Synchronous Bash calls have the same marker but exit in seconds, so any
-# match while the session is idle is a live Monitor / background bash.
-_count_live_monitors() {
-  local cpid="$1"
-  [ -n "$cpid" ] || { echo 0; return; }
-  ps -axo ppid=,command= 2>/dev/null \
-    | awk -v p="$cpid" '$1 == p && /\/tmp\/claude-[0-9a-f]+-cwd/ { n++ } END { print n+0 }'
-}
-
-# Count background Agent/Task/Workflow invocations still running for this
-# session. Unlike Monitor/run_in_background Bash, a background subagent runs
-# IN-PROCESS inside the main claude binary — it spawns no child OS process, so
-# there's no PID to walk to (confirmed empirically: ps shows no extra `claude`
-# process for an active background Agent call). The only externally-visible
-# signal is on disk: Claude Code writes a per-subagent transcript at
-# ~/.claude/projects/<project>/<session_id>/subagents/agent-<hex>.jsonl, whose
-# mtime advances continuously while the subagent is working and freezes the
-# moment it finishes. "Fresh mtime" is therefore the liveness check, playing
-# the same role the PID kill -0 check plays for `watching`. Workflow runs are
-# counted per run, not per transcript — see _count_live_workflows.
-#
-# Optional $2 excludes one agent's own transcript (basename "agent-<id>",
-# without .jsonl) from the count. Needed by the stray-working guard: a
-# subagent's SubagentStop is authoritative proof THAT agent just ended, but
-# its transcript's mtime is only a second or two old at that instant — well
-# inside the freshness window — so without excluding it, re-deriving liveness
-# right after its own SubagentStop would count it as still live and the
-# `agents` state would never clear until the file ages past CCG_AGENTS_FRESH_SEC
-# on some later, unrelated hook.
-_count_live_agents() {
-  local sid="$1" exclude="${2:-}" fresh="${CCG_AGENTS_FRESH_SEC:-60}" n=0 f age base
-  local now projects_dir
-  now=$(date +%s)
-  projects_dir="${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"
-  for f in "$projects_dir"/*/"$sid"/subagents/*.jsonl; do
-    [ -f "$f" ] || continue
-    if [ -n "$exclude" ]; then
-      base=$(basename "$f" .jsonl)
-      [ "$base" = "agent-$exclude" ] && continue
-    fi
-    age=$((now - $(stat -f %m "$f" 2>/dev/null || echo 0)))
-    [ "$age" -le "$fresh" ] || continue
-    # A fresh transcript whose agent already fired SubagentStop is not live.
-    _agent_stopped "$sid" "$f" && continue
-    n=$((n + 1))
-  done
-  echo "$((n + $(_count_live_workflows "$sid")))"
-}
-
-# Count Workflow runs still in flight for session $1. A workflow's agents
-# write their transcripts one level deeper than plain background agents —
-# <session_id>/subagents/workflows/wf_<runId>/agent-<hex>.jsonl, next to the
-# run's journal.jsonl — so the subagents/*.jsonl glob above never sees them.
-# Per-agent freshness is the wrong grain for a run anyway: between stages no
-# agent is running, so the last agent of a stage stopping would read as "all
-# done" mid-run (and fire a premature "Background task completed"). The run
-# is the unit instead: Claude Code writes its result file
-# <session_id>/workflows/wf_<runId>.json (status completed/failed) only when
-# the run ends, so "run dir present, result file absent" means in flight.
-# CCG_WORKFLOW_STALE_SEC (default 1800) caps that: a run dir with no file
-# touched for that long is an orphan (claude died mid-run and the session was
-# later resumed), not a live run. The duplicated copies in
-# sweep-bell-state.sh, notify.sh and the plugin must stay in sync with this one.
-_count_live_workflows() {
-  local sid="$1" stale="${CCG_WORKFLOW_STALE_SEC:-1800}" n=0 d newest now
-  now=$(date +%s)
-  for d in "${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"/*/"$sid"/subagents/workflows/wf_*; do
-    [ -d "$d" ] || continue
-    [ -f "${d%/subagents/workflows/*}/workflows/${d##*/}.json" ] && continue
-    newest=$(stat -f %m "$d"/* 2>/dev/null | sort -n | tail -n1)
-    [ $((now - ${newest:-0})) -le "$stale" ] || continue
-    n=$((n + 1))
-  done
-  echo "$n"
-}
-
-# Stopped-agent records: ~/.claude/.ccg/stopped/<sid>/<agent_id>, written on
-# a subagent's SubagentStop (see _record_agent_stop). Line 1 = the transcript's
-# mtime (stat %Fm, sub-second) at that moment; line 2 = transcript path (info
-# only). A fresh-mtime transcript can't tell "still writing" from "wrote its
-# last byte a second ago", so every live-agent counter (this one, the sweep's,
-# the plugin's, notify.sh's agents gate) consults the record and skips a
-# stopped agent's transcript. Without the record only THIS hook invocation
-# could exclude it, and the sweep/plugin would count it live for up to
-# CCG_AGENTS_FRESH_SEC and flip the session back to `agents`.
-#
-# Returns 0 (stopped, skip it) or 1 (no record, or the agent resumed).
-# Resume detection: Claude Code appends a `hook_success` attachment with
-# hookEvent=SubagentStop to the transcript ~0.1-1 s AFTER the hook runs, so a
-# changed mtime alone doesn't mean "resumed". The agent has resumed only if
-# the transcript's last line is something else (a resumed agent appends a
-# `user` "The coordinator sent a message..." entry, then assistant turns).
-# The duplicated copies in sweep-bell-state.sh, notify.sh and the plugin must
-# stay in sync with this one.
-_agent_stopped() {
-  local sid="$1" f="$2" agent rec cur recm last
-  agent=$(basename "$f" .jsonl); agent="${agent#agent-}"
-  rec="${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}/$sid/$agent"
-  [ -f "$rec" ] || return 1
-  cur=$(stat -f %Fm "$f" 2>/dev/null)
-  recm=$(head -n1 "$rec" 2>/dev/null)
-  [ "$cur" = "$recm" ] && return 0
-  last=$(tail -n1 "$f" 2>/dev/null | jq -r 'if .type == "attachment" and .attachment.hookEvent == "SubagentStop" then "stop" else "live" end' 2>/dev/null)
-  case "$last" in
-    stop) printf '%s\n%s\n' "$cur" "$f" > "$rec" 2>/dev/null; return 0 ;;  # post-stop hook attachment
-    live) rm -f "$rec" 2>/dev/null; return 1 ;;                             # resumed
-    *)    return 0 ;;   # last line unparseable (mid-write): keep excluded, re-check next time
-  esac
-}
-
-# Write the stopped-agent record for subagent $2 of session $1 (see above).
-_record_agent_stop() {
-  local sid="$1" agent="$2" f dir
-  dir="${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}/$sid"
-  for f in "${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"/*/"$sid"/subagents/agent-"$agent".jsonl; do
-    [ -f "$f" ] || continue
-    mkdir -p "$dir" 2>/dev/null
-    printf '%s\n%s\n' "$(stat -f %Fm "$f" 2>/dev/null)" "$f" > "$dir/$agent" 2>/dev/null
-    __trace "stopped-record agent=$agent transcript=$f"
-  done
-}
-
-# Sub-second wall clock for events.jsonl ts. gdate (coreutils) is the usual
-# source, but it lives in /opt/homebrew/bin; /usr/bin/perl always ships with
-# macOS and has Time::HiRes. Integer seconds only as a last resort — an
-# integer ts sorts BEFORE a same-second fractional one even when written
-# later. Duplicated in sweep-bell-state.sh.
-_ccg_now_frac() {
-  gdate +%s.%3N 2>/dev/null && return 0
-  /usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f\n", time' 2>/dev/null && return 0
-  date +%s
-}
-
-# Echo candidate ts $1, or $2 + 0.001 when $1 <= $2 ($2 = last ts logged for
-# this session, logical-state file line 3). Keeps each session's events
-# strictly increasing in ts whichever writer (this hook or the sweep) stamped
-# the previous one. Duplicated in sweep-bell-state.sh.
-_ccg_clamp_ts() {
-  awk -v t="$1" -v p="$2" 'BEGIN { if (p ~ /^[0-9]+(\.[0-9]+)?$/ && t + 0 <= p + 0) printf "%.3f\n", p + 0.001; else print t }'
-}
-
-# Resolve idle's refinement from LIVE signals: agents (background Agent/Task/
-# Workflow still running) > watching (live Monitor/run_in_background marker)
-# > plain idle. A background Agent/Task/Workflow is real progress, whereas
-# watching is just a live monitor observing something else; if both are true,
-# agents wins. Used both for the initial idle upgrade below AND by the
-# stray-working guard further down, which must re-derive this live rather
-# than trust the logical-state file — otherwise a background agent that
-# finishes seconds after the session settles to `agents` has no hook to
-# downgrade it, and the state sticks until an unrelated hook fires.
-#
-# Optional $3 is passed straight through to _count_live_agents as the
-# transcript to exclude (see its comment) — set by the stray-working guard
-# to the finishing subagent's own actor id, never by the initial idle-upgrade
-# call site (which has no "this one just ended" signal to exclude).
-_resolve_idle_refinement() {
-  local sid="$1" cpid="$2" exclude="${3:-}"
-  if [ "$(_count_live_agents "$sid" "$exclude")" -gt 0 ]; then
-    printf 'agents'
-  elif [ -n "$cpid" ] && [ "$(_count_live_monitors "$cpid")" -gt 0 ]; then
-    printf 'watching'
-  else
-    printf 'idle'
-  fi
-}
 
 effective_status="$status"
 claude_pid=""
@@ -294,6 +134,20 @@ case "$status" in
     claude_pid=$(_find_claude_pid 2>/dev/null || true)
     ;;
 esac
+# CronCreate/CronDelete maintain the session's cron markers. One-shot jobs (recurring:false)
+# get none: they fire once and auto-delete.
+if [ "${hook_event:-}" = "PostToolUse" ] && [ -n "$claude_pid" ]; then
+  case "${tool_name:-}" in
+    CronCreate)
+      [ "$tool_recurring" = "true" ] && _cron_mark "$session_id" "$claude_pid" "$tool_job_id"
+      __trace "cron create job=${tool_job_id:-<none>} recurring=$tool_recurring"
+      ;;
+    CronDelete)
+      _cron_unmark "$session_id" "$tool_input_id"
+      __trace "cron delete job=$tool_input_id"
+      ;;
+  esac
+fi
 if [ "$status" = "idle" ]; then
   effective_status=$(_resolve_idle_refinement "$session_id" "$claude_pid")
   [ "$effective_status" != "idle" ] && __trace "idle upgraded to $effective_status (session_id=$session_id)"
@@ -494,6 +348,7 @@ case "$status" in
     if [ "$status" = "end" ]; then
       rm -rf "${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}/$session_id" 2>/dev/null
       rm -f "${CCG_BG_NOTIFY_DIR:-$HOME/.claude/.ccg/bgnotify}/$session_id" 2>/dev/null
+      _clear_crons "$session_id"
     fi
     __trace "pending cleared (status=$status)"
     ;;

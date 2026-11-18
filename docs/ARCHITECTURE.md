@@ -66,6 +66,18 @@ to extend this, change `_count_live_monitors` to a transitive descendant
 walk. Immediate children covers Monitor and `run_in_background` for the
 main session, which is the common case.
 
+**Cron jobs.** A session with a live `CronCreate` job is also `watching`: the
+job runs in-process and spawns no child, so the monitor check can't see it.
+`tab-title.sh`'s `PostToolUse` branch writes a marker per recurring job at
+`~/.claude/.ccg/crons/<sid>/<job_id>` (override: `CCG_CRONS_DIR`): line 1 is
+the claude PID, line 2 an expiry 7 days out, matching `CronCreate`'s
+auto-expiry, which fires no hook. `CronDelete` removes the marker; `end`
+clears the session's dir. Markers whose PID is dead, or that are expired, are
+ignored and pruned, so a session that exited or resumed under a new PID drops
+its jobs. One-shot jobs (`recurring: false`) get no marker. The shared
+resolver in `hooks/lib/live-state.sh` checks monitors and cron markers, and the
+sweep and plugin use it too.
+
 ## Agents-running state
 
 **Decision:** A session in `idle` state is upgraded to `agents` when it has

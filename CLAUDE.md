@@ -183,6 +183,7 @@ Claude runs in this repo, referenced from `.claude/settings.json`).
 | `swiftbar/ghostty-bells.30s.sh` | Reads state dir, emits dropdown (sessions + dashboard entry), dispatches sweep in background | SwiftBar 30 s poll + push-refresh URL |
 | `.ccg/dashboard.html` | Single-file metrics dashboard; fetches `events.jsonl` over HTTP every second | Served via `python3 -m http.server` from `~/.claude/.ccg/` |
 | `.ccg/config.json` | Mode config (`{"mode":"notifs|off|always-on"}`); shipped with `always-on`. Also `fleetBreakMin` (minutes, default 10): gaps between busy stretches longer than this count as breaks, not fleet-idle time. Also `idleHotkeyMods` (default `"ctrl+opt"`; `false`/`""` disables): modifier prefix for the per-row idle-focus hotkeys — the plugin appends SwiftBar `shortcut=<mods>+N` (1…9, then 0) to the first 10 Idle rows | Read by `tab-title.sh` and the SwiftBar plugin; the dashboard re-reads `fleetBreakMin` every tick |
+| `hooks/lib/live-state.sh` | Live-state helpers sourced by `tab-title.sh`, `sweep-bell-state.sh`, `notify.sh` and the plugin: counters for monitors, agents, workflows and cron markers; stopped-agent records; `_resolve_idle_refinement` (agents > watching > idle). Installed to `~/.claude/hooks/lib/`. Edit here, not in the callers. | Sourced |
 | `tests/validate.sh` | End-to-end validator; see below | Manual / CI |
 
 ## Environment variables
@@ -242,6 +243,10 @@ Claude runs in this repo, referenced from `.claude/settings.json`).
   a Workflow run with no result file: a run dir with no file touched for
   this long is not counted live by `_count_live_workflows` (claude died
   mid-run). See "Workflow runs" in `docs/ARCHITECTURE.md`.
+- **`CCG_CRONS_DIR`** — override the cron-job marker directory (default
+  `~/.claude/.ccg/crons`). One subdir per session, one file per recurring
+  `CronCreate` job (line 1 = claude PID, line 2 = expiry epoch). See "Cron
+  jobs" in `docs/ARCHITECTURE.md`.
 - **`CCG_STOPPED_DIR`** — override the stopped-agent record directory
   (default `~/.claude/.ccg/stopped`). One subdir per session, one file per
   subagent whose `SubagentStop` fired (line 1 = transcript mtime via

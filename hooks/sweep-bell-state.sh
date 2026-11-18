@@ -42,6 +42,9 @@ EVENT_LOG="${CCG_EVENT_LOG:-$HOME/.claude/.ccg/events.jsonl}"
 STOPPED_DIR="${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}"
 BG_NOTIFY_DIR="${CCG_BG_NOTIFY_DIR:-$HOME/.claude/.ccg/bgnotify}"
 
+# Shared live-state helpers (also used by tab-title.sh and notify.sh).
+source "$(dirname "$0")/lib/live-state.sh"
+
 # The SwiftBar plugin dispatches this script with SwiftBar's minimal PATH
 # (/usr/bin:/bin:/usr/sbin:/sbin), which lacks Homebrew — so gdate (event
 # timestamps) and terminal-notifier (deferred completion notification,
@@ -49,40 +52,6 @@ BG_NOTIFY_DIR="${CCG_BG_NOTIFY_DIR:-$HOME/.claude/.ccg/bgnotify}"
 # caller's own PATH entries (e.g. the validator's terminal-notifier stubs)
 # still win.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
-
-# Sub-second wall clock for events.jsonl ts — duplicated from tab-title.sh
-# (keep in sync). Falls back to /usr/bin/perl (always on macOS) when gdate is
-# unavailable, and to integer seconds only as a last resort.
-_ccg_now_frac() {
-  gdate +%s.%3N 2>/dev/null && return 0
-  /usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f\n", time' 2>/dev/null && return 0
-  date +%s
-}
-# Echo candidate ts $1, or $2 + 0.001 when $1 <= $2 ($2 = last ts logged for
-# the session, logical-state file line 3) — duplicated from tab-title.sh.
-_ccg_clamp_ts() {
-  awk -v t="$1" -v p="$2" 'BEGIN { if (p ~ /^[0-9]+(\.[0-9]+)?$/ && t + 0 <= p + 0) printf "%.3f\n", p + 0.001; else print t }'
-}
-
-# Stopped-agent record check — duplicated from tab-title.sh's _agent_stopped
-# (keep in sync; see the full rationale there). Returns 0 when transcript $2
-# of session $1 belongs to an agent whose SubagentStop was recorded and that
-# hasn't resumed since.
-_agent_stopped() {
-  local sid="$1" f="$2" agent rec cur recm last
-  agent=$(basename "$f" .jsonl); agent="${agent#agent-}"
-  rec="$STOPPED_DIR/$sid/$agent"
-  [ -f "$rec" ] || return 1
-  cur=$(stat -f %Fm "$f" 2>/dev/null)
-  recm=$(head -n1 "$rec" 2>/dev/null)
-  [ "$cur" = "$recm" ] && return 0
-  last=$(tail -n1 "$f" 2>/dev/null | jq -r 'if .type == "attachment" and .attachment.hookEvent == "SubagentStop" then "stop" else "live" end' 2>/dev/null)
-  case "$last" in
-    stop) printf '%s\n%s\n' "$cur" "$f" > "$rec" 2>/dev/null; return 0 ;;
-    live) rm -f "$rec" 2>/dev/null; return 1 ;;
-    *)    return 0 ;;
-  esac
-}
 
 # Staleness cap (minutes) for state files that carry NO claude PID. Under the
 # current hooks every live session writes its ancestor claude PID (bell-state
@@ -280,58 +249,13 @@ fi
 # is authoritative.
 #
 # Correction steps for an idle/watching/agents file:
-#   1. _count_live_agents — re-check subagent transcript freshness.
-#   2. _count_live_monitors — re-check claude marker-child liveness.
-#   3. Derive effective state (agents > watching > idle).
-#   4. If it differs from the stored line-2 state, rewrite the bell-state file
+#   1. _resolve_idle_refinement — re-check agents, monitors and cron markers (lib/live-state.sh; agents > watching > idle).
+#   2. If it differs from the stored line-2 state, rewrite the bell-state file
 #      and push the new ANSI title to the session's TTY.
 #
 # BELL_MODE/CCG_PROJECTS_DIR/CCG_AGENTS_FRESH_SEC are inherited from the
 # environment (set at top of script or via callers); we read BELL_CONFIG here
 # to stay in sync with the current mode.
-
-_sweep_count_live_agents() {
-  local sid="$1" fresh="${CCG_AGENTS_FRESH_SEC:-60}" n=0 f age
-  local now projects_dir
-  now=$(date +%s)
-  projects_dir="${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"
-  for f in "$projects_dir"/*/"$sid"/subagents/*.jsonl; do
-    [ -f "$f" ] || continue
-    age=$(( now - $(stat -f %m "$f" 2>/dev/null || echo 0) ))
-    [ "$age" -le "$fresh" ] || continue
-    # Honor tab-title.sh's SubagentStop exclusion. Without this the sweep
-    # counted a just-stopped agent's still-fresh transcript as live and
-    # flipped the session the hook had just settled to `idle` back to
-    # `agents` for up to CCG_AGENTS_FRESH_SEC (phantom ☕️, delayed
-    # completion notification, and an `agents` event the hook then dedup'd).
-    _agent_stopped "$sid" "$f" && continue
-    n=$((n + 1))
-  done
-  echo "$((n + $(_sweep_count_live_workflows "$sid")))"
-}
-
-# In-flight Workflow runs (run dir present, result file not yet written,
-# touched within CCG_WORKFLOW_STALE_SEC). Duplicated from tab-title.sh's
-# _count_live_workflows — keep in sync; full rationale there.
-_sweep_count_live_workflows() {
-  local sid="$1" stale="${CCG_WORKFLOW_STALE_SEC:-1800}" n=0 d newest now
-  now=$(date +%s)
-  for d in "${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"/*/"$sid"/subagents/workflows/wf_*; do
-    [ -d "$d" ] || continue
-    [ -f "${d%/subagents/workflows/*}/workflows/${d##*/}.json" ] && continue
-    newest=$(stat -f %m "$d"/* 2>/dev/null | sort -n | tail -n1)
-    [ $((now - ${newest:-0})) -le "$stale" ] || continue
-    n=$((n + 1))
-  done
-  echo "$n"
-}
-
-_sweep_count_live_monitors() {
-  local cpid="$1"
-  [ -n "$cpid" ] || { echo 0; return; }
-  ps -axo ppid=,command= 2>/dev/null \
-    | awk -v p="$cpid" '$1 == p && /\/tmp\/claude-[0-9a-f]+-cwd/ { n++ } END { print n+0 }'
-}
 
 # Load current bell mode so we write (or skip) state files consistently.
 # Default "notifs" mirrors tab-title.sh's own default (an empty/missing/
@@ -360,14 +284,7 @@ if [ -d "$STATE_DIR" ] && [ "$_sweep_bell_mode" = "always-on" ]; then
     kill -0 "$cpid" 2>/dev/null || continue             # PID dead; let PID-liveness pass handle it
 
     sid=$(basename "$f")
-    # Re-derive effective state.
-    if [ "$(_sweep_count_live_agents "$sid")" -gt 0 ]; then
-      new_st="agents"
-    elif [ "$(_sweep_count_live_monitors "$cpid")" -gt 0 ]; then
-      new_st="watching"
-    else
-      new_st="idle"
-    fi
+    new_st=$(_resolve_idle_refinement "$sid" "$cpid")
 
     [ "$new_st" = "$stored_st" ] && continue            # already correct; nothing to do
 
@@ -422,13 +339,7 @@ if [ -d "$SESSION_STATE_DIR" ]; then
     kill -0 "$spid" 2>/dev/null || continue             # dead; the end-reconcile pass above handles it
 
     sid=$(basename "$f")
-    if [ "$(_sweep_count_live_agents "$sid")" -gt 0 ]; then
-      new_st="agents"
-    elif [ "$(_sweep_count_live_monitors "$spid")" -gt 0 ]; then
-      new_st="watching"
-    else
-      new_st="idle"
-    fi
+    new_st=$(_resolve_idle_refinement "$sid" "$spid")
 
     [ "$new_st" = "$stored_st" ] && continue
 
@@ -469,9 +380,11 @@ if [ -d "$SESSION_STATE_DIR" ]; then
   done < <(find "$SESSION_STATE_DIR" -type f 2>/dev/null)
 fi
 
-unset -f _sweep_count_live_agents _sweep_count_live_workflows _sweep_count_live_monitors
 
 __trace "exit pruned=$pruned"
+
+# Cron markers of dead claude processes (session exited, or resumed under a new PID).
+_prune_crons
 
 # Pending-input set cleanup. tab-title.sh keeps a per-session dir of unanswered
 # permission requests at ~/.claude/.ccg/pending/<sid>/ to hold the bell up while

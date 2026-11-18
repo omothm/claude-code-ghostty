@@ -97,70 +97,21 @@ if [ "$tool_name" = "AskUserQuestion" ]; then
   icon="❓"
 fi
 
+# Shared live-state helpers (also used by tab-title.sh and sweep-bell-state.sh).
+source "$(dirname "$0")/lib/live-state.sh"
+
 # Gate=agents: suppress this notification if a background Agent/Task/Workflow
-# subagent is still live for this session. Mirrors tab-title.sh's
-# _count_live_agents — a per-subagent transcript at
+# subagent is still live for this session. Uses _count_live_agents from
+# lib/live-state.sh — a per-subagent transcript at
 # ~/.claude/projects/<project>/<session_id>/subagents/agent-<hex>.jsonl whose
 # mtime is still fresh means the work isn't actually done yet, even though the
 # main turn just paused. The agents -> idle edge later sends the deferred
 # "Background task completed" via bg-notify.sh.
 #
-# A fresh transcript whose agent already fired SubagentStop (a stopped-agent
-# record under CCG_STOPPED_DIR, written by tab-title.sh) is NOT live: the
-# agent finished or paused a moment ago, and its mtime is just recent. Without
-# honoring the record, the Stop hook's "Task completed" would be swallowed
-# while tab-title.sh (which does honor it) settles the session to plain idle —
-# so no agents -> idle edge ever fires the deferred notification either.
-# Duplicated from tab-title.sh's _agent_stopped — keep in sync.
-_agent_stopped() {
-  local sid="$1" f="$2" agent rec cur recm last
-  agent=$(basename "$f" .jsonl); agent="${agent#agent-}"
-  rec="${CCG_STOPPED_DIR:-$HOME/.claude/.ccg/stopped}/$sid/$agent"
-  [ -f "$rec" ] || return 1
-  cur=$(stat -f %Fm "$f" 2>/dev/null)
-  recm=$(head -n1 "$rec" 2>/dev/null)
-  [ "$cur" = "$recm" ] && return 0
-  last=$(tail -n1 "$f" 2>/dev/null | jq -r 'if .type == "attachment" and .attachment.hookEvent == "SubagentStop" then "stop" else "live" end' 2>/dev/null)
-  case "$last" in
-    stop) printf '%s\n%s\n' "$cur" "$f" > "$rec" 2>/dev/null; return 0 ;;
-    live) rm -f "$rec" 2>/dev/null; return 1 ;;
-    *)    return 0 ;;
-  esac
-}
-# In-flight Workflow runs (run dir present, result file not yet written,
-# touched within CCG_WORKFLOW_STALE_SEC). Duplicated from tab-title.sh's
-# _count_live_workflows — keep in sync; full rationale there.
-_count_live_workflows() {
-  local sid="$1" stale="${CCG_WORKFLOW_STALE_SEC:-1800}" n=0 d newest now
-  now=$(date +%s)
-  for d in "${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"/*/"$sid"/subagents/workflows/wf_*; do
-    [ -d "$d" ] || continue
-    [ -f "${d%/subagents/workflows/*}/workflows/${d##*/}.json" ] && continue
-    newest=$(stat -f %m "$d"/* 2>/dev/null | sort -n | tail -n1)
-    [ $((now - ${newest:-0})) -le "$stale" ] || continue
-    n=$((n + 1))
-  done
-  echo "$n"
-}
-if [ "$gate" = "agents" ]; then
-  _fresh="${CCG_AGENTS_FRESH_SEC:-60}"
-  _projects_dir="${CCG_PROJECTS_DIR:-$HOME/.claude/projects}"
-  _now=$(date +%s)
-  for _f in "$_projects_dir"/*/"$session_id"/subagents/*.jsonl; do
-    [ -f "$_f" ] || continue
-    _age=$(( _now - $(stat -f %m "$_f" 2>/dev/null || echo 0) ))
-    if [ "$_age" -le "$_fresh" ] && ! _agent_stopped "$session_id" "$_f"; then
-      __trace "early-exit reason=agents-live session_id=$session_id transcript=$_f age=${_age}s"
-      __dbg "gate=agents suppressed notification: session_id=$session_id live transcript=$_f age=${_age}s"
-      exit 0
-    fi
-  done
-  if [ "$(_count_live_workflows "$session_id")" -gt 0 ]; then
-    __trace "early-exit reason=workflow-live session_id=$session_id"
-    __dbg "gate=agents suppressed notification: session_id=$session_id in-flight workflow run"
-    exit 0
-  fi
-  unset _fresh _projects_dir _now _f _age
+if [ "$gate" = "agents" ] && [ "$(_count_live_agents "$session_id")" -gt 0 ]; then
+  __trace "early-exit reason=agents-live session_id=$session_id"
+  __dbg "gate=agents suppressed notification: session_id=$session_id"
+  exit 0
 fi
 message=$(echo "$input" | jq -r --arg def "$default_message" '
   .message
