@@ -12,16 +12,16 @@
 #                    session transcript into a readable log file, surface it
 #                    as the notification message, and make clicking focus the
 #                    tab AND open that log. Used by the StopFailure hook.
-#   gate             If "agents": suppress this notification entirely when a
-#                    background Agent/Task/Workflow subagent is still live for
-#                    this session (same freshness signal tab-title.sh's
-#                    `agents` state uses). Used by the Stop hook's "Task
-#                    completed" notification — the main turn paused, but the
-#                    work isn't actually done while a subagent is still
-#                    running. The agents -> idle edge (tab-title.sh or the
-#                    sweep) later sends the deferred "Background task
-#                    completed" via bg-notify.sh. Not used by PermissionRequest or
-#                    StopFailure notifications, which must never be suppressed.
+#   gate             If "agents": suppress this notification entirely while the
+#                    session's idle refinement is not plain idle: a live
+#                    background Agent/Task/Workflow, Claude-owned monitor or
+#                    cron job (_resolve_idle_refinement). Used by the Stop
+#                    hook's "Task completed" notification: the main turn
+#                    paused, but background work is still running. The
+#                    agents/watching -> idle edge (tab-title.sh or the sweep)
+#                    later sends the deferred "Background task completed" via
+#                    bg-notify.sh. Not used by PermissionRequest or StopFailure
+#                    notifications, which must never be suppressed.
 #
 # Focus skip: when Ghostty is frontmost with this session's tab selected, the
 # terminal-notifier send is skipped (tab-title/state updates still run). A
@@ -100,18 +100,18 @@ fi
 # Shared live-state helpers (also used by tab-title.sh and sweep-bell-state.sh).
 source "$(dirname "$0")/lib/live-state.sh"
 
-# Gate=agents: suppress this notification if a background Agent/Task/Workflow
-# subagent is still live for this session. Uses _count_live_agents from
-# lib/live-state.sh — a per-subagent transcript at
-# ~/.claude/projects/<project>/<session_id>/subagents/agent-<hex>.jsonl whose
-# mtime is still fresh means the work isn't actually done yet, even though the
-# main turn just paused. The agents -> idle edge later sends the deferred
-# "Background task completed" via bg-notify.sh.
-#
-if [ "$gate" = "agents" ] && [ "$(_count_live_agents "$session_id")" -gt 0 ]; then
-  __trace "early-exit reason=agents-live session_id=$session_id"
-  __dbg "gate=agents suppressed notification: session_id=$session_id"
-  exit 0
+# Gate=agents: suppress this notification while the session's idle refinement
+# is not plain idle (live subagent/workflow, Claude-owned monitor or cron job).
+# Re-derived from live signals, not the logical-state file: the Stop hook runs
+# tab-title.sh in parallel, so that file may not be written yet. The later
+# agents/watching -> idle edge sends the deferred "Background task completed".
+if [ "$gate" = "agents" ]; then
+  refined=$(_resolve_idle_refinement "$session_id" "$(_find_claude_pid 2>/dev/null)")
+  if [ "$refined" != "idle" ]; then
+    __trace "early-exit reason=$refined-live session_id=$session_id"
+    __dbg "gate=agents suppressed notification ($refined): session_id=$session_id"
+    exit 0
+  fi
 fi
 message=$(echo "$input" | jq -r --arg def "$default_message" '
   .message

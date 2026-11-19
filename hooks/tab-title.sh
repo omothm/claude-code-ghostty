@@ -101,29 +101,6 @@ else
   base_title="Claude Code | $dir_name ($short_id)"
 fi
 
-# Find the ancestor `claude` PID. Used to detect live Claude-owned monitors
-# (Monitor tool / Bash run_in_background) so an idle session with active work
-# in the background can be surfaced as `watching` instead of plain `idle`.
-# CCG_CLAUDE_PID is an explicit override used by the validator.
-_find_claude_pid() {
-  if [ -n "${CCG_CLAUDE_PID:-}" ]; then
-    printf '%s' "$CCG_CLAUDE_PID"
-    return 0
-  fi
-  local p=$PPID
-  for _ in 1 2 3 4 5 6 7 8; do
-    [ -n "$p" ] && [ "$p" != "0" ] && [ "$p" != "1" ] || break
-    local c
-    c=$(ps -p "$p" -o comm= 2>/dev/null | tr -d ' ')
-    case "$c" in
-      claude|*/claude) printf '%s' "$p"; return 0 ;;
-    esac
-    p=$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ')
-  done
-  return 1
-}
-
-
 effective_status="$status"
 claude_pid=""
 # Resolve the ancestor claude PID for all write states (input/working/idle).
@@ -525,19 +502,30 @@ case "$effective_status" in
           # events.jsonl.
           printf '%s\n%s\n%s\n' "$effective_status" "$claude_pid" "$ts" > "$session_state_file"
         fi
-        # agents -> idle: the last background Agent/Task/Workflow just stopped
-        # while the session sat idle (typically this very SubagentStop). Arm
-        # the deferred "Background task completed" ping rather than sending it:
-        # the subagent's result often wakes the main agent, whose own Stop
-        # "Task completed" would double it, and idle/agents flapping would fire
-        # once per edge. bg-notify.sh sends it only if nothing superseded it.
-        # The sweep arms on the same edge when it observes it first; only one
-        # of the two can see the edge, since whichever logs `idle` first moves
-        # the logical state off `agents`.
-        if [ "$prev_state" = "agents" ] && [ "$effective_status" = "idle" ]; then
-          "$(dirname "$0")/bg-notify.sh" arm "$session_id" "$ts" "${CLAUDE_PROJECT_DIR:-$PWD}" > /dev/null 2>&1
-          __trace "agents-finished-notify armed: sid=$session_id"
-        fi
+        # agents/watching -> idle: the last background Agent/Task/Workflow,
+        # monitor or cron just ended while the session sat idle (typically
+        # this very SubagentStop). Arm the deferred "Background task
+        # completed" ping rather than sending it: the result often wakes the
+        # main agent, whose own Stop "Task completed" would double it, and
+        # flapping would fire once per edge. bg-notify.sh sends it only if
+        # nothing superseded it. The sweep arms on the same edge when it
+        # observes it first; only one of the two can see the edge, since
+        # whichever logs `idle` first moves the logical state off it.
+        # Not on Stop/StopFailure: their parallel notify.sh already notifies,
+        # and may clear the marker before this arm lands.
+        case "$prev_state" in
+          agents|watching)
+            if [ "$effective_status" = "idle" ]; then
+              case "${hook_event:-}" in
+                Stop|StopFailure)
+                  __trace "bg-finished-notify skip: edge on ${hook_event}, notify.sh covers it" ;;
+                *)
+                  "$(dirname "$0")/bg-notify.sh" arm "$session_id" "$ts" "${CLAUDE_PROJECT_DIR:-$PWD}" > /dev/null 2>&1
+                  __trace "bg-finished-notify armed: sid=$session_id prev=$prev_state" ;;
+              esac
+            fi
+            ;;
+        esac
       fi
     else
       __trace "event-log skip (no transition, state=$effective_status)"

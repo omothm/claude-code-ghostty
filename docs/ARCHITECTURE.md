@@ -66,6 +66,14 @@ to extend this, change `_count_live_monitors` to a transitive descendant
 walk. Immediate children covers Monitor and `run_in_background` for the
 main session, which is the common case.
 
+**Notifications:** a session that stops into `watching` gets no "Task
+completed" (the Stop hook's `gate=agents` also checks monitors and cron
+markers), and the `watching → idle` edge arms the deferred 'Background task
+completed' ping instead — see [Deferred completion
+notification](#deferred-completion-notification-agents-gated-stop-notification).
+`_find_claude_pid` lives in `hooks/lib/live-state.sh` so `notify.sh`'s gate
+resolves the same PID.
+
 **Cron jobs.** A session with a live `CronCreate` job is also `watching`: the
 job runs in-process and spawns no child, so the monitor check can't see it.
 `tab-title.sh`'s `PostToolUse` branch writes a marker per recurring job at
@@ -473,29 +481,36 @@ to ❓ would never match, because the live tab title reads `❓ …` while the s
 **Problem:** The `Stop` hook's "Task completed" `notify.sh` call fires
 whenever the main agent's turn ends — including when a backgrounded
 Agent/Task/Workflow subagent is still running (the tab-title `agents`
-state). That's misleading: the main turn paused, but the fleet isn't
-actually done, and notifying at that moment trains the user to check in on
+state), or a Claude-owned monitor or cron job is still live (`watching`).
+That's misleading: the main turn paused, but the work isn't actually done,
+and notifying at that moment trains the user to check in on
 false-positive "done" pings.
 
 **Decision:** `notify.sh` accepts an optional 5th argument, `gate`. When
 called with `gate=agents` (the Stop hook's call site: `notify.sh '✅' 'Task
-completed' '' '' agents`), it checks the same liveness signal
-`tab-title.sh`'s `_count_live_agents` uses — a fresh (`CCG_AGENTS_FRESH_SEC`,
-default 60s) subagent transcript under
-`~/.claude/projects/*/<session_id>/subagents/*.jsonl` — and exits silently
-before sending anything if one is found. Other call sites
-(`PermissionRequest`, `StopFailure`) don't pass `gate`, so they're never
-suppressed.
+completed' '' '' agents`), it runs `_resolve_idle_refinement` from
+`hooks/lib/live-state.sh` — the same resolver `tab-title.sh`, the sweep and
+the plugin use — with the claude PID from `_find_claude_pid`, and exits
+silently before sending anything unless it returns `idle`. So a fresh
+(`CCG_AGENTS_FRESH_SEC`, default 60s) subagent transcript, an in-flight
+Workflow run, a live monitor child of the claude PID, or a live cron marker
+each suppress it. It re-derives from live signals rather than reading the
+logical-state file because Claude Code runs the Stop hook's `tab-title.sh
+idle` in parallel, so that file may not be written yet. Other call sites
+(`PermissionRequest`, `StopFailure`, and `bg-notify.sh`'s deferred send)
+don't pass `gate`, so they're never suppressed.
 
 **Why not suppress outright:** that would create a silent gap: nothing else
-was watching for the background agent to actually finish. The counterpart
+was watching for the background work to actually finish. The counterpart
 lives in `sweep-bell-state.sh`'s existing logical-state idle-refinement
 pass (see [Agents-running state](#agents-running-state)) — the same pass
-that already rewrites a session's logical state from `agents` to `idle`
-once the subagent transcript goes stale now also arms `bg-notify.sh` for a
-'Background task completed' notification on that specific `agents → idle`
-edge (not `watching → idle`, not `idle → idle` no-ops; see [Delayed
-send](#delayed-send-bg-notifysh)). This pass already runs every
+that already rewrites a session's logical state from `agents` or
+`watching` to `idle` once the transcript goes stale or the monitor/cron is
+gone also arms `bg-notify.sh` for a 'Background task completed'
+notification on those `agents → idle` and `watching → idle` edges (not
+`idle → idle` no-ops; see [Delayed send](#delayed-send-bg-notifysh)). For a
+monitor or cron that ends without waking Claude, no hook fires at all, so
+this pass is the only signal. It already runs every
 ~30s via the SwiftBar plugin regardless of bell mode, so it's the natural
 place to catch "background work just finished" without adding a new
 poller. `cwd` for the notification's subtitle is looked up from the most
@@ -508,15 +523,24 @@ ends is its own `SubagentStop`, which `tab-title.sh` resolves straight to
 record](#stopped-agent-records-subagentstop-exclusion-that-sticks), keeps
 there). The sweep then never observes `agents`, so `tab-title.sh` arms the
 same deferred 'Background task completed' itself whenever it logs a
-logical `agents → idle` transition. The two can't double-arm: whichever
-logs `idle` first moves the logical state off `agents`, and the other sees
-no edge. The sweep remains the watcher for the no-`SubagentStop` path (the
-transcript simply ages out). Before this, the notification only arrived
+logical `agents → idle` or `watching → idle` transition. The two can't
+double-arm: whichever logs `idle` first moves the logical state off
+`agents`/`watching`, and the other sees no edge. The sweep remains the
+watcher for the no-hook path (the transcript simply ages out, or the
+monitor exits quietly). Before this, the notification only arrived
 because the sweep wrongly re-counted the stopped agent as live and then saw
 it age out ~60 s later. The `notify.sh` agents gate also honors stopped-agent
 records — otherwise the Stop hook's "Task completed" would be suppressed by
 a stopped-but-fresh transcript while `tab-title.sh` settles to plain `idle`,
 and the user would get neither notification.
+
+**No arm on `Stop`/`StopFailure`:** a monitor's exit wakes Claude; if the
+woken turn calls no tools, no hook moves the logical state off `watching`,
+so that turn's `Stop` is what logs `watching → idle`. Its parallel
+`notify.sh` already sends "Task completed" (or the error notification), and
+may clear the marker before `tab-title.sh` arms, so an arm there would
+double it 30 s later. `tab-title.sh` skips arming when the hook event is
+`Stop` or `StopFailure`, for `agents → idle` too.
 
 ### Delayed send (bg-notify.sh)
 
@@ -549,9 +573,10 @@ happens exactly where the send used to.
 
 **Why the ts check, not just "line 1 is idle":** any transition at all
 since the edge (e.g. `idle → working → idle` for a quick turn, or `idle →
-watching → idle`) rewrites line 3. Each of those means the user or the main
-agent has moved on, and the turn's own Stop covers completion, so a stale
-ping 30 s later would be noise. It costs nothing extra: line 3 is already
+agents`) rewrites line 3. Each of those means the user or the main agent has
+moved on, and the turn's own Stop covers completion, so a stale ping 30 s
+later would be noise. A later `watching → idle` is a new edge and re-arms
+with its own ts. It costs nothing extra: line 3 is already
 written on every transition.
 
 **Why 30 s:** 231 Stop pings landed 5–30 s after the edge; a shorter delay
@@ -571,9 +596,10 @@ an `agents` edge without the marker anyway.
 **Rejected alternative (notify.sh writes a "last sent" stamp the checker
 compares against the edge ts):** it covers a send that lands *before* the
 arm, which a marker clear cannot. But the Stop hook's `tab-title.sh idle`
-and `notify.sh` run in parallel and Stop's previous logical state is
-`working`, not `agents`, so Stop never produces the edge itself; the race
-would need slack-tuned timestamps for no observed case.
+and `notify.sh` run in parallel and the race would need slack-tuned
+timestamps. The only way Stop itself logs the edge is a tool-less woken turn
+(previous state still `watching` or `agents`), and there `tab-title.sh`
+simply does not arm (see "No arm on `Stop`/`StopFailure`" above).
 
 ### Focused-tab skip
 

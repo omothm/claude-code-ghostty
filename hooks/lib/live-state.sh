@@ -14,6 +14,25 @@ _ccg_clamp_ts() {
   awk -v t="$1" -v p="$2" 'BEGIN { if (p ~ /^[0-9]+(\.[0-9]+)?$/ && t + 0 <= p + 0) printf "%.3f\n", p + 0.001; else print t }'
 }
 
+# Ancestor `claude` PID of the calling hook (walks up from $PPID, max 8 hops). Used for monitor
+# detection and stored on line 3 of state files. CCG_CLAUDE_PID overrides the walk (validator).
+_find_claude_pid() {
+  if [ -n "${CCG_CLAUDE_PID:-}" ]; then
+    printf '%s' "$CCG_CLAUDE_PID"
+    return 0
+  fi
+  local p=$PPID c
+  for _ in 1 2 3 4 5 6 7 8; do
+    [ -n "$p" ] && [ "$p" != "0" ] && [ "$p" != "1" ] || break
+    c=$(ps -p "$p" -o comm= 2>/dev/null | tr -d ' ')
+    case "$c" in
+      claude|*/claude) printf '%s' "$p"; return 0 ;;
+    esac
+    p=$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ')
+  done
+  return 1
+}
+
 # Count live Monitor / run_in_background children of claude PID $1. Their command lines carry the
 # `/tmp/claude-<hex>-cwd` marker. Sync Bash calls match too but exit in seconds, so an idle match is a live monitor.
 _count_live_monitors() {

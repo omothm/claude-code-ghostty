@@ -999,17 +999,24 @@ grep -qF -- "-message Background task completed" "$IRNOTIFY_ARGS" 2>/dev/null \
   || ng "sweep idle-refinement: no completion notification fired (got: $(cat "$IRNOTIFY_ARGS" 2>/dev/null))"
 rm -f "$CCG_SESSION_STATE_DIR/$IRSID6"
 
-# 6b. A plain idle->idle (no transition) or non-agents->idle transition must
-#     NOT fire the notification — only the specific agents->idle edge.
-IRSID7="ir-notify-nowatch-$$"
+# 6b. watching->idle (a monitor/cron that ended without waking Claude) fires
+#     it too; a plain idle session with no edge does not.
+IRSID7="ir-notify-watch-$$"
+IRSID8="ir-notify-idle-$$"
 mkdir -p "$CCG_PROJECTS_DIR/fake-project/$IRSID7/subagents"
 printf 'watching\n%s\n' "$$" > "$CCG_SESSION_STATE_DIR/$IRSID7"
+printf 'idle\n%s\n' "$$" > "$CCG_SESSION_STATE_DIR/$IRSID8"
 : > "$IRNOTIFY_ARGS"
 "$HOOKS_DIR/sweep-bell-state.sh" > /dev/null 2>&1
-grep -qF -- "-message Background task completed" "$IRNOTIFY_ARGS" 2>/dev/null \
-  && ng "sweep idle-refinement: watching->idle wrongly fired notification (got: $(cat "$IRNOTIFY_ARGS" 2>/dev/null))" \
-  || ok "sweep idle-refinement: watching->idle does not fire completion notification"
-rm -f "$CCG_SESSION_STATE_DIR/$IRSID7"
+_bg_wait "$IRSID7"; _bg_wait "$IRSID8"
+[ "$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$IRSID7" 2>/dev/null)" = "idle" ] \
+  && [ "$(grep -F -- "-group ccg-$IRSID7" "$IRNOTIFY_ARGS" 2>/dev/null | grep -cF -- "-message Background task completed")" = "1" ] \
+  && ok "sweep idle-refinement: watching->idle fires 'Background task completed' notification" \
+  || ng "sweep idle-refinement: watching->idle did not fire exactly one notification (state=$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$IRSID7" 2>/dev/null) got: $(cat "$IRNOTIFY_ARGS" 2>/dev/null))"
+grep -F -- "-group ccg-$IRSID8" "$IRNOTIFY_ARGS" 2>/dev/null | grep -qF -- "-message Background task completed" \
+  && ng "sweep idle-refinement: idle->idle (no edge) wrongly fired notification" \
+  || ok "sweep idle-refinement: idle->idle (no edge) does not fire completion notification"
+rm -f "$CCG_SESSION_STATE_DIR/$IRSID7" "$CCG_SESSION_STATE_DIR/$IRSID8"
 
 export PATH="$_saved_path_ir"
 
@@ -2246,6 +2253,36 @@ grep -qF -- "-message Needs your input" "$TN_ARGS_FILE2" 2>/dev/null \
   && ok "no gate arg: notification fires even with live transcript (ungated call site)" \
   || ng "no gate arg: notification wrongly suppressed (got: $(cat "$TN_ARGS_FILE2" 2>/dev/null))"
 
+# (e) a live Claude-owned monitor (resolves to watching) suppresses it too.
+#     The gate re-derives this itself: no logical-state file exists here.
+AG_SID5="agentsGateMonitor"
+(exec -a "_fake-mon-gate /tmp/claude-face-cwd live" sleep 30) &
+_gate_mon=$!
+FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $_gate_mon"
+sleep 0.2
+: > "$TN_ARGS_FILE2"
+( export CCG_CLAUDE_PID=$$
+  echo "{\"session_id\":\"$AG_SID5\"}" | "$HOOKS_DIR/notify.sh" '✅' 'Task completed' '' '' agents > /dev/null 2>&1 )
+[ ! -s "$TN_ARGS_FILE2" ] && ok "gate=agents: live monitor suppresses notification" \
+  || ng "gate=agents: notification fired despite live monitor (got: $(cat "$TN_ARGS_FILE2" 2>/dev/null))"
+kill "$_gate_mon" 2>/dev/null; wait "$_gate_mon" 2>/dev/null
+: > "$TN_ARGS_FILE2"
+( export CCG_CLAUDE_PID=$$
+  echo "{\"session_id\":\"$AG_SID5\"}" | "$HOOKS_DIR/notify.sh" '✅' 'Task completed' '' '' agents > /dev/null 2>&1 )
+grep -qF -- "-message Task completed" "$TN_ARGS_FILE2" 2>/dev/null \
+  && ok "gate=agents: sends once the monitor has exited (resolves to idle)" \
+  || ng "gate=agents: still suppressed after the monitor exited (got: $(cat "$TN_ARGS_FILE2" 2>/dev/null))"
+
+# (f) a live cron marker (resolves to watching) suppresses it.
+AG_SID6="agentsGateCron"
+mkdir -p "$CCG_CRONS_DIR/$AG_SID6"
+printf '%s\n%s\n' "$$" "$(( $(date +%s) + 3600 ))" > "$CCG_CRONS_DIR/$AG_SID6/job1"
+: > "$TN_ARGS_FILE2"
+echo "{\"session_id\":\"$AG_SID6\"}" | "$HOOKS_DIR/notify.sh" '✅' 'Task completed' '' '' agents > /dev/null 2>&1
+[ ! -s "$TN_ARGS_FILE2" ] && ok "gate=agents: live cron marker suppresses notification" \
+  || ng "gate=agents: notification fired despite live cron marker (got: $(cat "$TN_ARGS_FILE2" 2>/dev/null))"
+rm -rf "${CCG_CRONS_DIR:?}/$AG_SID6"
+
 rm -rf "$CCG_PROJECTS_DIR"; unset CCG_PROJECTS_DIR
 rm -rf "$BELL_STATE_DIR/$AG_SID4" "$CCG_SESSION_STATE_DIR/$AG_SID4" "$CCG_PENDING_DIR/$AG_SID4"
 export PATH="$_saved_path2"
@@ -2881,7 +2918,52 @@ _bg_edge_tt "$B7"
 printf '{"session_id":"%s"}\n' "$B7" | "$HOOKS_DIR/tab-title.sh" end > /dev/null 2>&1
 [ ! -f "$CCG_BG_NOTIFY_DIR/$B7" ] && ok "bg-notify: end removes the session's marker" || ng "bg-notify: end left the marker"
 
-for _b in "$B1" "$B2" "$B3" "$B4" "$B5" "$B6" "$B7"; do _bg_wait "$_b"; done
+# watching -> idle: a monitor or cron ended. Same arming as agents -> idle.
+_bg_edge_watch() {
+  printf 'watching\n999999\n1000.000\n' > "$CCG_SESSION_STATE_DIR/$1"
+  _bg_idle "$1"
+}
+# 9. tab-title.sh path, stays idle.
+B9="bgWatchStay-$$"
+_bg_edge_watch "$B9"
+[ "$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B9")" = "idle" ] && [ -f "$CCG_BG_NOTIFY_DIR/$B9" ] && [ "$(_bg_pings "$B9")" = "0" ] \
+  && ok "bg-notify: tab-title.sh watching -> idle edge arms the marker without pinging immediately" \
+  || ng "bg-notify: tab-title.sh watching -> idle not armed (state=$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B9") pings=$(_bg_pings "$B9"))"
+# 12. Sweep path: the stored claude PID is alive but has no monitor child.
+#     Runs before 10 spawns a monitor under $$, which B6 (pid $$) would see.
+B12="bgWatchSweep-$$"
+sleep 30 &
+_bg_dummy=$!
+FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $_bg_dummy"
+printf 'watching\n%s\n1000.000\n' "$_bg_dummy" > "$B6DIR/$B12"
+CCG_SESSION_STATE_DIR="$B6DIR" "$HOOKS_DIR/sweep-bell-state.sh" > /dev/null 2>&1
+[ "$(sed -n '1p' "$B6DIR/$B12")" = "idle" ] && [ -f "$CCG_BG_NOTIFY_DIR/$B12" ] && [ "$(_bg_pings "$B12")" = "0" ] \
+  && ok "bg-notify: sweep watching -> idle edge arms the marker without pinging immediately" \
+  || ng "bg-notify: sweep watching -> idle not armed (state=$(sed -n '1p' "$B6DIR/$B12") pings=$(_bg_pings "$B12"))"
+# 10. Back to watching within the delay (a new monitor under the claude PID).
+B10="bgWatchBack-$$"
+_bg_edge_watch "$B10"
+(exec -a "_fake-mon-bg /tmp/claude-beef-cwd live" sleep 30) &
+_bg_mon=$!
+FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $_bg_mon"
+sleep 0.2
+( export CCG_CLAUDE_PID=$$; _bg_idle "$B10" )
+# 11. Back to working within the delay.
+B11="bgWatchWork-$$"
+_bg_edge_watch "$B11"
+printf '{"session_id":"%s","hook_event_name":"UserPromptSubmit"}\n' "$B11" | "$HOOKS_DIR/tab-title.sh" working > /dev/null 2>&1
+# 13. Stop-hook race: the edge lands on Stop, whose parallel notify.sh sends
+#     "Task completed" and clears the marker first. tab-title.sh must not arm
+#     after it, or the Background ping would double it.
+B13="bgWatchStop-$$"
+printf 'watching\n999999\n1000.000\n' > "$CCG_SESSION_STATE_DIR/$B13"
+printf '{"session_id":"%s","hook_event_name":"Stop"}\n' "$B13" | "$HOOKS_DIR/notify.sh" '✅' 'Task completed' '' '' agents > /dev/null 2>&1
+printf '{"session_id":"%s","hook_event_name":"Stop"}\n' "$B13" | "$HOOKS_DIR/tab-title.sh" idle > /dev/null 2>&1
+[ "$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B13")" = "idle" ] && [ ! -f "$CCG_BG_NOTIFY_DIR/$B13" ] \
+  && ok "bg-notify: watching -> idle on Stop does not arm (notify.sh covers it)" \
+  || ng "bg-notify: Stop edge armed a marker (state=$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B13"))"
+
+for _b in "$B1" "$B2" "$B3" "$B4" "$B5" "$B6" "$B7" "$B9" "$B10" "$B11" "$B12" "$B13"; do _bg_wait "$_b"; done
 export CCG_BG_NOTIFY_DELAY_SEC=1
 
 [ "$(_bg_pings "$B1")" = "1" ] && ok "bg-notify: one ping after the delay when the session stays idle" \
@@ -2902,6 +2984,21 @@ _bg_agent_gone "$B3"
 [ "$(_bg_pings "$B6")" = "1" ] && ok "bg-notify: sweep-armed ping fires once after the delay" \
   || ng "bg-notify: sweep-armed ping count wrong (got $(_bg_pings "$B6"))"
 [ "$(_bg_pings "$B7")" = "0" ] && ok "bg-notify: no ping after end" || ng "bg-notify: pinged after end"
+[ "$(_bg_pings "$B9")" = "1" ] && ok "bg-notify: tab-title.sh watching -> idle pings once after the delay" \
+  || ng "bg-notify: watching -> idle expected 1 ping (got $(_bg_pings "$B9"))"
+[ "$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B10")" = "watching" ] && [ "$(_bg_pings "$B10")" = "0" ] \
+  && ok "bg-notify: no ping when the state returns to watching within the delay" \
+  || ng "bg-notify: pinged after returning to watching (state=$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B10") pings=$(_bg_pings "$B10"))"
+kill "$_bg_mon" 2>/dev/null; wait "$_bg_mon" 2>/dev/null
+[ "$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B11")" = "working" ] && [ "$(_bg_pings "$B11")" = "0" ] \
+  && ok "bg-notify: no ping when watching -> idle returns to working within the delay" \
+  || ng "bg-notify: pinged after watching -> idle -> working (state=$(sed -n '1p' "$CCG_SESSION_STATE_DIR/$B11") pings=$(_bg_pings "$B11"))"
+[ "$(_bg_pings "$B12")" = "1" ] && ok "bg-notify: sweep watching -> idle pings once after the delay" \
+  || ng "bg-notify: sweep watching -> idle expected 1 ping (got $(_bg_pings "$B12"))"
+kill "$_bg_dummy" 2>/dev/null; wait "$_bg_dummy" 2>/dev/null
+[ "$(_bg_pings "$B13")" = "0" ] && [ "$(_bg_pings "$B13" 'Task completed')" = "1" ] \
+  && ok "bg-notify: Stop-hook watching -> idle sends only 'Task completed', no Background ping" \
+  || ng "bg-notify: Stop-hook watching -> idle double ping (background=$(_bg_pings "$B13") task=$(_bg_pings "$B13" 'Task completed'))"
 
 # 8. The sweep's synthetic end and 12 h hard-age pass also drop markers.
 B8="bgDead-$$"

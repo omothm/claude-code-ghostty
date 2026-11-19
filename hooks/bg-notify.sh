@@ -4,9 +4,10 @@
 #        bg-notify.sh fire <session_id> <token>   (internal: the detached checker)
 #
 # `arm` is called by tab-title.sh and sweep-bell-state.sh on a logical
-# `agents -> idle` edge, with <edge_ts> = the ts they just wrote to line 3 of
-# the session's logical-state file. It writes a per-session marker with a
-# fresh token and spawns a fully detached checker, then returns at once.
+# `agents -> idle` or `watching -> idle` edge, with <edge_ts> = the ts they
+# just wrote to line 3 of the session's logical-state file. It writes a
+# per-session marker with a fresh token and spawns a fully detached checker,
+# then returns at once.
 # After CCG_BG_NOTIFY_DELAY_SEC (default 30) the checker sends the
 # notification only if:
 #   - the marker still holds its token (a newer edge re-armed, or notify.sh

@@ -364,13 +364,13 @@ if [ -d "$SESSION_STATE_DIR" ]; then
     pruned=$((pruned + 1))
     __trace "logical-refinement-correct: sid=$sid $stored_st->$new_st (pid=$spid ts=$ev_ts)"
 
-    # agents -> idle: a backgrounded Agent/Task/Workflow whose transcript aged
-    # out with no SubagentStop (or whose Workflow run wrote its result file)
-    # has finished. Nothing else re-checks a quiet `agents` session, so this
-    # is where its "Background task completed" ping gets armed — deferred via
-    # bg-notify.sh, same as tab-title.sh's edge. Mode-independent, like this
-    # whole pass.
-    if [ "$stored_st" = "agents" ] && [ "$new_st" = "idle" ]; then
+    # agents/watching -> idle: a backgrounded Agent/Task/Workflow whose
+    # transcript aged out with no SubagentStop (or whose Workflow run wrote its
+    # result file), or a monitor/cron that ended without waking Claude, has
+    # finished. Nothing else re-checks a quiet session, so this is where its
+    # "Background task completed" ping gets armed — deferred via bg-notify.sh,
+    # same as tab-title.sh's edge. Mode-independent, like this whole pass.
+    if { [ "$stored_st" = "agents" ] || [ "$stored_st" = "watching" ]; } && [ "$new_st" = "idle" ]; then
       last_cwd=$(jq -rs --arg sid "$sid" \
         '[.[] | select(.session_id==$sid) | select(.cwd != "")] | last | .cwd // empty' "$EVENT_LOG" 2>/dev/null)
       "$HOOKS_DIR/bg-notify.sh" arm "$sid" "$ev_ts" "$last_cwd" > /dev/null 2>&1
