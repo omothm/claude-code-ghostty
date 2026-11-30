@@ -28,7 +28,6 @@ environment variables, and the validator summary, see the root
   - [`end` is terminal until resume — dashboard straggler guard](#end-is-terminal-until-resume--dashboard-straggler-guard)
 - [Plugin display swap: ` | ` → ` — `](#plugin-display-swap----)
 - [Dashboard north-star metric: "Fleet idle on you"](#dashboard-north-star-metric-fleet-idle-on-you)
-- [Bell section metric: "Fleet stalled on bells"](#bell-section-metric-fleet-stalled-on-bells)
 
 ## Watching state
 
@@ -127,7 +126,7 @@ PID-based since there's no subagent PID to check.
 
 The `agents` state is a refinement of `idle` like `watching`: it's excluded
 from `notifs` mode's state file (only logged to `events.jsonl`), and it's
-**busy, not parked**, in the dashboard's fleet-idle and bell-stall metrics — the
+**busy, not parked**, in the dashboard's fleet-idle metric — the
 opposite of `watching`'s exclusion, since a background agent is genuinely
 advancing the work while a monitor is merely observing.
 
@@ -871,8 +870,8 @@ be included.
 ## Dashboard north-star metric: "Fleet idle on you"
 
 **Context:** most sessions now run in auto mode, so permission bells are
-rare and the old bell-centric north-star ("Fleet stalled on you", below)
-almost never has enough on-the-hook time to score. In auto mode the fleet
+rare and a bell-centric metric almost never has enough on-the-hook time to
+score. In auto mode the fleet
 waits on you at a different moment: a session *finishes* and nothing else is
 running while you review its output and decide the next prompt.
 
@@ -942,14 +941,12 @@ width. It replaced a five-band stacked area chart whose translucent fills
 overlapped and which showed state counts without saying where time was
 lost.
 
-**Verdict banner:** `verdictFor(idle, conc, stall, base)` is pure (sliced
-out by `// <verdictFor>` markers for the validator) with precedence: bells
-(bell stall ≥ 50% — rare, but one allow rule fixes it) → quiet (idle gated)
-→ idle-critical (≥ 50%, a fixed floor) → idle-high (worse than your typical
-day) → fanout (concurrent share worse than your typical day) → good (on par
-or better on both). **Fleet-idle dominates concurrency** for the same
-reason stall used to: idle fleet time is wall-clock you lost; low
-concurrency is only opportunity cost.
+**Verdict banner:** `verdictFor(idle, conc, base)` is pure (sliced out by
+`// <verdictFor>` markers for the validator) with precedence: quiet (idle
+gated) → idle-critical (≥ 50%, a fixed floor) → idle-high (worse than your
+typical day) → fanout (concurrent share worse than your typical day) → good
+(on par or better on both). **Fleet-idle dominates concurrency**: idle fleet
+time is wall-clock you lost; low concurrency is only opportunity cost.
 
 **Why the middle cut-offs are relative, not fixed:** the first version used
 fixed 35% idle / 30% concurrency cut-offs, eyeballed from one month of data.
@@ -964,76 +961,3 @@ tick (a smoothing choice, not a quality bar); and with **no baseline** for
 a lever (new install, thin history) that lever falls back to the old
 absolute cut-off. The fleet helpers live between `// <fleetMetrics>`
 markers and are validator-tested on a synthetic fleet.
-
-## Bell section metric: "Fleet stalled on bells"
-
-Demoted from north-star to the dashboard's lower "Permission bells"
-section (it was the headline before auto mode). Its definition and the
-reasoning below are unchanged.
-
-**Decision:** the bell-stall metric is **fleet-stall share**, not
-a per-bell latency. Per 5-min bin: a bin is *stalled* when ≥1 session is
-awaiting input AND zero sessions are working. Share = stalled bins ÷
-**bell-pending bins** (bins with ≥1 session awaiting input). Reads as "of
-the time I was on the hook, how much did I waste with no agent making
-progress."
-
-The reasoning behind every choice in its definition (arrived at
-empirically against real `events.jsonl` data — re-deriving it from scratch
-is expensive, so it's recorded here):
-
-**Rejected alternative (median/p90 per bell):** any central tendency over
-"the bells that survive" suffers two biases the user actively hits:
-*survivorship* (automating trivial bells removes the easy members, so the
-median of what's left rises even at constant behavior) and *queueing
-inflation* (more parallel agents → each bell's latency includes time spent
-serving other bells, Little's Law). Both make the number a moving goalpost
-that punishes good behavior. Median and p90 are kept only as
-**diagnostics** (bottom row), never as the goal.
-
-**Why bell-pending bins as denominator, not "any engaged time":** the
-bell-pending denominator gives a readable dynamic range (~20–60% on real
-days) vs. the flat ~4–5% you get dividing by all-engaged time, which
-under-reads as a lever. Verified: same stalls read 5% (engaged denom) vs
-27% (bell-pending denom) on the same day.
-
-The metric is *composition-invariant* (trimming easy bells doesn't move
-it) and *concurrency-correct* (wall-clock bins, not summed-per-session, so
-more agents don't inflate it) — the two properties median/p90 lack.
-
-**Watching counts as idle:** A `watching` session is parked; only a
-background monitor is alive, which isn't *your* forward progress. So
-`watching` is excluded from both the stalled numerator and the engaged
-denominator — a bell pending while only a monitor ticks still counts as a
-stall. (Chosen deliberately over treating watching as activity.)
-
-**Agents-running counts as engaged, the opposite of watching:** A session
-in the `agents` state has a background Agent/Task/Workflow actually
-delegating work, not just observing — real progress toward the fleet's
-goal. So a bell pending while a background agent runs elsewhere is NOT a
-stall: `agents` is added alongside `working` in the stalled-bin check
-(`w === 0 && ag === 0`). This is the deliberate mirror image of the
-watching decision above — the two states look superficially similar (both
-are refinements of `idle`) but have opposite treatment because one is
-passive observation and the other is active delegated work.
-
-**Why the gate is on bell-pending bins, not bell count/session
-count/work time:** `STALL_MIN_SAMPLE = 12` (= 1 h on the hook) gates on the
-metric's own denominator — the textbook precision gate, since standard
-error of a proportion is governed by *its* `n`. The empirical clincher:
-bell-count/session/work-time gates are *anti-correlated* with reliability
-on real data — e.g. 05-13 (67 bells, 387 work-min, but only 9 bell-pending
-bins → noisy 67%) vs 05-24 (25 bells, 87 work-min, but 220 bell-pending
-bins → the genuine worst day at 100%). Any activity-based gate hides 05-24
-(low bells) while showing 05-13 (high bells) — exactly backwards. Only the
-bell-pending-bin gate ranks them correctly. Below the floor the 24h card
-shows `—` and chart days render blank (tooltip: "Too few bells to score").
-
-**Why 5-min bins:** the stall % is bin-invariant from 1–10 min on real data
-(26/28/27/25%), so the choice isn't an artifact. 5 min is the sweet spot
-because its gate floor lands at a meaningful 1 h (12 bins) — at 1 min the
-floor would be a useless 12 min, at 15 min the dominant-state rule erases
-fast bells entirely (a 4-min bell never dominates a 15-min bin →
-on-the-hook collapses to 0). Finer bins (2 min) capture sub-5-min bells
-more faithfully but cost chart smoothness; only switch if rewarding
-sub-5-min responsiveness becomes a goal.

@@ -2306,37 +2306,34 @@ if command -v node >/dev/null 2>&1 && [ -f "$DASHBOARD_PATH" ]; then
 const B = (i, c) => ({ idleShare: i, concShare: c });   // your typical day
 const NOB = B(null, null);                             // no baseline yet
 const cases = [
-  // [fleetIdle, conc, bellStall, base, expectedKind]
-  [null, null, null, B(0.4, 0.3), 'quiet'],         // no signal at all
-  [null, 0.10, null, B(0.4, 0.3), 'quiet'],         // idle gated → quiet even with low conc
-  [null, null, 0.60, B(0.4, 0.3), 'bells'],         // bell stall surfaces even when fleet is gated
-  [0.20, 0.80, 0.50, B(0.4, 0.3), 'bells'],         // boundary: 0.5 bell stall dominates a good fleet
-  [0.20, 0.80, 0.49, B(0.4, 0.3), 'good'],          // just below the bell threshold → ignored
+  // [fleetIdle, conc, base, expectedKind]
+  [null, null, B(0.4, 0.3), 'quiet'],         // no signal at all
+  [null, 0.10, B(0.4, 0.3), 'quiet'],         // idle gated → quiet even with low conc
   // Fixed 50% floor wins even when it's better than your typical day.
-  [0.50, 0.80, null, B(0.60, 0.3), 'idle-critical'],
-  [0.49, 0.80, null, B(0.60, 0.3), 'good'],         // under the floor and better than typical
+  [0.50, 0.80, B(0.60, 0.3), 'idle-critical'],
+  [0.49, 0.80, B(0.60, 0.3), 'good'],         // under the floor and better than typical
   // Relative idle: worse than typical by more than the 2pt band → act.
-  [0.43, 0.80, null, B(0.40, 0.3), 'idle-high'],    // 3pt worse
-  [0.42, 0.80, null, B(0.40, 0.3), 'good'],         // exactly at the band edge → on par
-  [0.25, 0.80, null, B(0.20, 0.3), 'idle-high'],    // under the old absolute 35% but worse than *your* 20%
-  [0.38, 0.80, null, B(0.45, 0.3), 'good'],         // over the old absolute 35% but better than typical
+  [0.43, 0.80, B(0.40, 0.3), 'idle-high'],    // 3pt worse
+  [0.42, 0.80, B(0.40, 0.3), 'good'],         // exactly at the band edge → on par
+  [0.25, 0.80, B(0.20, 0.3), 'idle-high'],    // under the old absolute 35% but worse than *your* 20%
+  [0.38, 0.80, B(0.45, 0.3), 'good'],         // over the old absolute 35% but better than typical
   // Relative concurrency, checked only once idle is on par or better.
-  [0.30, 0.40, null, B(0.40, 0.50), 'fanout'],      // conc 10pt below typical
-  [0.30, 0.48, null, B(0.40, 0.50), 'good'],        // conc inside the band → on par
-  [0.30, 0.20, null, B(0.40, 0.10), 'good'],        // under the old absolute 30% but above *your* 10%
-  [0.45, 0.10, null, B(0.40, 0.50), 'idle-high'],   // idle worse dominates conc worse
-  [0.30, null, null, B(0.40, 0.50), 'good'],        // conc gated → never fanout
+  [0.30, 0.40, B(0.40, 0.50), 'fanout'],      // conc 10pt below typical
+  [0.30, 0.48, B(0.40, 0.50), 'good'],        // conc inside the band → on par
+  [0.30, 0.20, B(0.40, 0.10), 'good'],        // under the old absolute 30% but above *your* 10%
+  [0.45, 0.10, B(0.40, 0.50), 'idle-high'],   // idle worse dominates conc worse
+  [0.30, null, B(0.40, 0.50), 'good'],        // conc gated → never fanout
   // No baseline yet → absolute fallbacks (35% idle, 30% conc).
-  [0.35, 0.80, null, NOB, 'idle-high'],
-  [0.34, 0.29, null, NOB, 'fanout'],
-  [0.34, 0.30, null, NOB, 'good'],
-  [0.34, 0.80, null, undefined, 'good'],            // base omitted entirely
-  [0.40, 0.80, null, B(null, 0.5), 'idle-high'],    // per-lever fallback: no idle baseline only
+  [0.35, 0.80, NOB, 'idle-high'],
+  [0.34, 0.29, NOB, 'fanout'],
+  [0.34, 0.30, NOB, 'good'],
+  [0.34, 0.80, undefined, 'good'],            // base omitted entirely
+  [0.40, 0.80, B(null, 0.5), 'idle-high'],    // per-lever fallback: no idle baseline only
 ];
 let bad = 0;
-for (const [i, c, s, base, want] of cases) {
-  const got = verdictFor(i, c, s, base).kind;
-  if (got !== want) { bad++; console.log(`FAIL idle=${i} conc=${c} stall=${s} base=${JSON.stringify(base)}: want ${want}, got ${got}`); }
+for (const [i, c, base, want] of cases) {
+  const got = verdictFor(i, c, base).kind;
+  if (got !== want) { bad++; console.log(`FAIL idle=${i} conc=${c} base=${JSON.stringify(base)}: want ${want}, got ${got}`); }
 }
 process.exit(bad);
 NODE
@@ -2348,7 +2345,7 @@ NODE
     fi
     # Sanity: every branch kind the renderer switches on must be one verdictFor
     # can actually return — guards against a renamed kind drifting out of sync.
-    for kind in bells quiet idle-critical idle-high fanout good; do
+    for kind in quiet idle-critical idle-high fanout good; do
       grep -q "case '$kind'" "$DASHBOARD_PATH" \
         && ok "renderVerdict handles '$kind'" \
         || ng "renderVerdict missing case for '$kind'"
@@ -3246,12 +3243,12 @@ NODE
     else
       ng "stripStragglers mismatch: $node_out"
     fi
-    # All three per-session consumers must run events through stripStragglers,
+    # Both per-session consumers must run events through stripStragglers,
     # or a straggler leaks into the timeline/daily spans even if the cards are
-    # clean. There are exactly three per-session loops; assert all are guarded.
+    # clean. There are exactly two per-session loops; assert both are guarded.
     strip_uses=$(grep -c "stripStragglers(rawEvs)" "$DASHBOARD_PATH")
-    [ "$strip_uses" = "3" ] && ok "all 3 per-session loops strip stragglers" \
-      || ng "expected 3 stripStragglers(rawEvs) call sites, found $strip_uses"
+    [ "$strip_uses" = "2" ] && ok "both per-session loops strip stragglers" \
+      || ng "expected 2 stripStragglers(rawEvs) call sites, found $strip_uses"
   fi
 else
   skip "dashboard straggler handling (node or dashboard.html absent)"

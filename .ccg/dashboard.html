@@ -121,11 +121,9 @@ h2 .h2-sub { text-transform: none; letter-spacing: 0; font-weight: 400; }
   border-left: 3px solid var(--accent-idle);
 }
 .verdict.act   { background: rgba(209,75,75,0.10); border-left-color: var(--accent-dead); }
-.verdict.warn  { background: rgba(212,101,26,0.10); border-left-color: var(--accent-wait); }
 .verdict.good  { background: rgba(46,139,87,0.12);  border-left-color: var(--accent-work); }
 @media (prefers-color-scheme: dark) {
   .verdict.act  { background: rgba(255,107,107,0.12); }
-  .verdict.warn { background: rgba(240,133,64,0.14); }
   .verdict.good { background: rgba(76,175,106,0.14); }
 }
 .verdict-icon { font-size: 15px; line-height: 1.35; flex: 0 0 auto; }
@@ -165,7 +163,6 @@ h2 .h2-sub { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .delta .worse  { color: var(--bad-fg); font-weight: 600; }
 .chart-box { position: relative; height: 180px; }
 .chart-box.tall { height: 250px; }
-.chart-box.short { height: 170px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--muted); justify-content: flex-end; }
 .chips b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 .chips .dead b { color: var(--accent-dead); }
@@ -184,7 +181,6 @@ h2 .h2-sub { text-transform: none; letter-spacing: 0; font-weight: 400; }
 }
 .card .sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
 .card.work .value { color: var(--accent-work); }
-.card.wait .value { color: var(--accent-wait); }
 .card.agents .value { color: var(--accent-agents); }
 .card.watch .value { color: var(--accent-watch); }
 .card.idle .value { color: var(--accent-idle); }
@@ -287,22 +283,6 @@ h2 .h2-sub { text-transform: none; letter-spacing: 0; font-weight: 400; }
   <b>Fleet idle on you</b> is the north star: of your <em>active time</em> (busy stretches plus the 1–<span class="break-min">10</span> min gaps between them), the share when no session was working and no background agent was running — you were reviewing, deciding or away for a moment and the whole fleet waited. Gaps over <span class="break-min">10</span> min count as breaks, not idle (set <code>fleetBreakMin</code> in <code>config.json</code> to change it). Close the red gaps by queuing the next task in another session <em>before</em> you sit down to review a finished one.  <b>Concurrent share</b> and <b>agent-hours</b> are the payoff: more of your busy time with ≥2 sessions running, and more total session-time worked per day. Deltas compare the last 24h to the median of your previous 7 active days. Background agents (☕️) count as busy; watching (👀) and idle don't.
 </p>
 
-<h2>Permission bells <span class="h2-sub">· rare in auto mode, but each one can stall the fleet</span></h2>
-<div class="cards">
-  <div class="card wait"><div class="label">Fleet stalled on bells</div><div class="value" id="t-stall-share">—</div><div class="sub">of on-the-hook time, nothing else running</div></div>
-  <div class="card"><div class="label">Bells answered</div><div class="value" id="t-bells">0</div><div class="sub">🔔 → next-event pairs · 24h</div></div>
-  <div class="card wait"><div class="label">Median per bell</div><div class="value" id="t-latency">—</div><div class="sub">typical wait you cost each 🔔</div></div>
-  <div class="card wait"><div class="label">p90 per bell</div><div class="value" id="t-p90-latency">—</div><div class="sub">90% of 🔔 answered within</div></div>
-  <div class="card wait"><div class="label">Total wait</div><div class="value" id="t-input">—</div><div class="sub">summed across all 🔔</div></div>
-</div>
-<div class="panel">
-  <div class="panel-head">
-    <div><div class="label">Fleet stalled on bells · last 30 days</div><div class="hint">share of on-the-hook time with nothing else running · lower is better</div></div>
-  </div>
-  <div class="chart-box short"><canvas id="trend"></canvas></div>
-</div>
-<p class="caption">On-the-hook time is any 5-min bin with ≥1 session awaiting you; a <em>stall</em> is such a bin with no agent working and no background agent running. Days with under an hour on the hook are left blank rather than scored on noise. If this ever lights up in auto mode, it's usually one recurring permission prompt — find it and add an allow rule.</p>
-
 <h2>Time by state <span class="h2-sub">· last 24h</span></h2>
 <div class="cards">
   <div class="card work"><div class="label">Working</div><div class="value" id="t-working">—</div><div class="sub">⏳ summed across sessions</div></div>
@@ -324,8 +304,6 @@ const NOW_RECENT_SEC = 12 * 3600;  // a session counts as "right now" if its las
 const STATES = ['working', 'input', 'agents', 'watching', 'idle'];
 const TREND_DAYS = 30;             // daily-trend chart window
 const BASELINE_DAYS = 7;           // "typical" = median of this many previous active days
-const P90_MIN_SAMPLE = 8;          // min bells in the window before p90 is stable enough to show
-const STALL_MIN_SAMPLE = 12;       // min bell-pending 5-min bins (=1h on the hook) before stall-share is stable enough to show — below this it's just noise
 // Fleet-idle gap bounds. A gap between busy stretches shorter than MIN_GAP is
 // hook noise (agents↔idle flicker, an instant re-prompt) and counts as
 // neither busy nor idle; longer than the break threshold (`fleetBreakMin` in
@@ -380,18 +358,6 @@ function fmtDuration(secs) {
   if (h >= 1) return `${h}h ${m.toString().padStart(2, '0')}m`;
   if (m >= 1) return `${m}m`;
   return `${Math.round(secs)}s`;
-}
-
-function fmtLatency(secs) {
-  if (secs == null) return '—';
-  if (secs < 60) return `${Math.round(secs)}s`;
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    return `${h}h ${(m % 60).toString().padStart(2, '0')}m`;
-  }
-  return `${m}m ${s.toString().padStart(2, '0')}s`;
 }
 
 function fmtPct(x) {
@@ -458,7 +424,7 @@ function parseEvents(text) {
 // A fresh `idle` (SessionStart) DOES reopen it, because session ids are reused
 // across `claude --continue`/`--resume`. So: walk in ts order, mark ended on
 // `end`, clear on `idle`, and drop non-idle events seen while ended. Used by
-// every per-session consumer (right-now counts, the bell bins AND the fleet
+// every per-session consumer (right-now counts and the fleet
 // spans) so a straggler can neither inflate the "working" pill nor paint a
 // phantom open span. The markers are load-bearing: tests/validate.sh slices
 // this out to run it under Node. Keep them on their own lines.
@@ -652,26 +618,13 @@ function firstShownBin(tl, leadBins) {
 }
 // </fleetMetrics>
 
-// Bell metrics, state totals and right-now counts (per-session, 24h window).
+// State totals and right-now counts (per-session, 24h window).
 function compute(sessions, nowSec) {
   const cutoff = windowCutoff(nowSec);
 
   const totals = { working: 0, input: 0, agents: 0, watching: 0, idle: 0 };
-  const latencies = [];
   let started = 0;
   const latest = new Map();
-
-  // 5-min bin counters across the 24h window for the bell-stall metric. Each
-  // bin tracks the SET of session_ids whose DOMINANT state was X during that
-  // bin — a session contributes to exactly one state per bin, by majority
-  // time. Only working/input/agents are read; watching and idle are treated
-  // as non-engagement, so they're simply not recorded.
-  const bins = Math.floor(WINDOW_SEC / BIN_SEC);
-  const tlSets = {
-    working:  Array.from({ length: bins }, () => new Set()),
-    input:    Array.from({ length: bins }, () => new Set()),
-    agents:   Array.from({ length: bins }, () => new Set()),
-  };
 
   for (const [sid, rawEvs] of sessions) {
     if (rawEvs.length === 0) continue;
@@ -679,9 +632,6 @@ function compute(sessions, nowSec) {
     if (evs.length === 0) continue;
     if (evs[0].ts >= cutoff) started += 1;
     latest.set(sid, evs[evs.length - 1]);
-
-    // Per-bin time-per-state for this session. Sparse: bin -> { state: secs }.
-    const perBin = new Map();
 
     for (let i = 0; i < evs.length; i++) {
       const e = evs[i];
@@ -692,40 +642,7 @@ function compute(sessions, nowSec) {
       const en = Math.min(spanEnd, nowSec);
       if (en <= s) continue;
 
-      // Time-in-state totals (clipped to window).
       totals[e.state] += en - s;
-
-      const startBin = Math.max(0, Math.floor((s - cutoff) / BIN_SEC));
-      const endBin   = Math.min(bins - 1, Math.floor((en - cutoff - 1e-6) / BIN_SEC));
-      for (let b = startBin; b <= endBin; b++) {
-        const binStart = cutoff + b * BIN_SEC;
-        const binEnd   = binStart + BIN_SEC;
-        const slice    = Math.min(en, binEnd) - Math.max(s, binStart);
-        if (slice <= 0) continue;
-        let entry = perBin.get(b);
-        if (!entry) { entry = { working: 0, input: 0, agents: 0, watching: 0, idle: 0 }; perBin.set(b, entry); }
-        entry[e.state] += slice;
-      }
-    }
-
-    // Assign this session to its dominant state per bin. Ties resolve by
-    // STATES order (working > input > agents > watching > idle) — first
-    // state seen with the max time keeps it.
-    for (const [b, times] of perBin) {
-      let bestState = null;
-      let bestTime  = -1;
-      for (const st of STATES) {
-        if (times[st] > bestTime) { bestTime = times[st]; bestState = st; }
-      }
-      if (bestState && bestTime > 0 && tlSets[bestState]) tlSets[bestState][b].add(sid);
-    }
-
-    // Latency: input → next event for same session. Attribute the bell to
-    // the time of the `input` event and clip to the 24h window.
-    for (let i = 0; i < evs.length - 1; i++) {
-      if (evs[i].state !== 'input') continue;
-      if (evs[i].ts < cutoff) continue;
-      latencies.push(evs[i + 1].ts - evs[i].ts);
     }
   }
 
@@ -740,105 +657,11 @@ function compute(sessions, nowSec) {
     if (e.state === 'idle' && (oldestIdleTs == null || e.ts < oldestIdleTs)) oldestIdleTs = e.ts;
   }
 
-  // Bell-stall share: of your ON-THE-HOOK time (bins with ≥1 session awaiting
-  // input), the fraction STALLED ON YOU — a bell pending with zero sessions
-  // working AND zero sessions running a background agent. See the
-  // "Fleet stalled on bells" section of docs/ARCHITECTURE.md for why the
-  // denominator, the gate and the bin size are what they are.
-  let bellPendingBins = 0, stalledBins = 0;
-  for (let b = 0; b < bins; b++) {
-    const w = tlSets.working[b].size, inp = tlSets.input[b].size, ag = tlSets.agents[b].size;
-    if (inp > 0) bellPendingBins += 1;
-    if (inp > 0 && w === 0 && ag === 0) stalledBins += 1;
-  }
-  const stallShare = bellPendingBins >= STALL_MIN_SAMPLE ? stalledBins / bellPendingBins : null;
-
-  let medianLat = null, p90Lat = null;
-  if (latencies.length > 0) medianLat = median(latencies);
-  // p90 needs a minimum sample or it's just "the worst-ish one" and swings
-  // wildly; gate it so a sparse window shows — rather than a misleading number.
-  if (latencies.length >= P90_MIN_SAMPLE) p90Lat = percentile(latencies, 0.9);
-  const bells = latencies.length;
-
   const stuckTip = stuckTipVisible(oldestIdleTs, nowSec);
 
-  return { totals, nowCounts, started, medianLat, p90Lat, bells, stallShare, stuckTip };
+  return { totals, nowCounts, started, stuckTip };
 }
 
-// Daily bell-stall share over the last TREND_DAYS days. For each day, share =
-// fraction of BELL-PENDING bins (≥1 session awaiting input) that were STALLED
-// ON YOU (a bell pending, zero working, zero agents running). Watching counts
-// as idle. Days with fewer than STALL_MIN_SAMPLE bell-pending bins are gated
-// to null (no bar) so a near-idle day can't paint a misleading spike. Today's
-// bar is partial. Lower is better. Reuses the dominant-state-per-(session,bin)
-// rule from compute() so the chart matches the 24h card.
-function computeDailyStallShare(sessions, nowSec, days) {
-  const oldestStart = days.starts[0];
-  const windowEnd = days.starts[TREND_DAYS - 1] + 86400;
-
-  const binsPerDay = Math.floor(86400 / BIN_SEC);
-  const totalBins = binsPerDay * TREND_DAYS;
-  const tl = {
-    working:  Array.from({ length: totalBins }, () => new Set()),
-    input:    Array.from({ length: totalBins }, () => new Set()),
-    agents:   Array.from({ length: totalBins }, () => new Set()),
-  };
-
-  for (const [sid, rawEvs] of sessions) {
-    if (rawEvs.length === 0) continue;
-    const evs = stripStragglers(rawEvs);
-    const perBin = new Map();
-
-    for (let i = 0; i < evs.length; i++) {
-      const e = evs[i];
-      if (!STATES.includes(e.state)) continue;
-      const [spanStart, spanEnd] = spanFor(evs, i, nowSec);
-      const s = Math.max(spanStart, oldestStart);
-      const en = Math.min(spanEnd, windowEnd);
-      if (en <= s) continue;
-
-      const startBin = Math.max(0, Math.floor((s - oldestStart) / BIN_SEC));
-      const endBin   = Math.min(totalBins - 1, Math.floor((en - oldestStart - 1e-6) / BIN_SEC));
-      for (let b = startBin; b <= endBin; b++) {
-        const binStart = oldestStart + b * BIN_SEC;
-        const binEnd   = binStart + BIN_SEC;
-        const slice    = Math.min(en, binEnd) - Math.max(s, binStart);
-        if (slice <= 0) continue;
-        let entry = perBin.get(b);
-        if (!entry) { entry = { working: 0, input: 0, agents: 0, watching: 0, idle: 0 }; perBin.set(b, entry); }
-        entry[e.state] += slice;
-      }
-    }
-
-    for (const [b, times] of perBin) {
-      let bestState = null;
-      let bestTime  = -1;
-      for (const st of STATES) {
-        if (times[st] > bestTime) { bestTime = times[st]; bestState = st; }
-      }
-      if (bestState && bestTime > 0 && tl[bestState]) tl[bestState][b].add(sid);
-    }
-  }
-
-  const values = new Array(TREND_DAYS);
-  const counts = new Array(TREND_DAYS);
-  for (let d = 0; d < TREND_DAYS; d++) {
-    let bellPending = 0, stalled = 0;
-    for (let b = d * binsPerDay; b < (d + 1) * binsPerDay; b++) {
-      const w = tl.working[b].size, inp = tl.input[b].size, ag = tl.agents[b].size;
-      if (inp > 0) bellPending += 1;
-      if (inp > 0 && w === 0 && ag === 0) stalled += 1;
-    }
-    counts[d] = bellPending;
-    // Gate thin days to null (no bar) so a 2-bell day can't paint a scary 86%.
-    values[d] = bellPending >= STALL_MIN_SAMPLE ? stalled / bellPending : null;
-  }
-
-  return { labels: days.labels, values, counts };
-}
-
-// Local-midnight day boundaries for the trend window (DST-safe: each day is
-// built from the calendar, not by adding 86400).
 function trendDays(nowSec) {
   const starts = [], labels = [];
   for (let d = TREND_DAYS - 1; d >= 0; d--) {
@@ -886,8 +709,7 @@ function computeFleet(sessions, nowSec) {
 // typical day it picks the ONE highest-leverage move and returns
 // {kind, cls, icon}. Kept pure (no DOM, no formatting) so the validator can
 // assert precedence in isolation — renderVerdict() below wraps it with the
-// human copy. Order of precedence: a bell problem (rare in auto mode, but a
-// stalled fleet you can fix with one allow rule) → not enough signal → fleet
+// human copy. Order of precedence: not enough signal → fleet
 // idle past the fixed 50% floor → fleet idle worse than your typical day →
 // concurrency worse than your typical day → good. Fleet-idle dominates
 // concurrency because idle fleet time is wall-clock you lost; low
@@ -906,13 +728,12 @@ const VERDICT_IDLE_FLOOR = 0.5;      // always flag, whatever your typical is
 const VERDICT_BAND = 0.02;           // ±2pt around typical counts as "on par"
 const VERDICT_IDLE_HIGH_ABS = 0.35;  // fallback when there's no idle baseline
 const VERDICT_CONC_LOW_ABS = 0.3;    // fallback when there's no conc baseline
-function verdictFor(idle, conc, stall, base) {
+function verdictFor(idle, conc, base) {
   // idle is null when gated (under ACTIVE_MIN_SEC active time); conc is null
-  // under CONC_MIN_BUSY_SEC busy time; stall is null under STALL_MIN_SAMPLE.
+  // under CONC_MIN_BUSY_SEC busy time.
   // base.{idleShare,concShare} are null with no scored previous days.
   const bIdle = base && base.idleShare != null ? base.idleShare : null;
   const bConc = base && base.concShare != null ? base.concShare : null;
-  if (stall != null && stall >= 0.5) return { kind: 'bells', cls: 'warn', icon: '🔔' };
   if (idle == null)                  return { kind: 'quiet', cls: '',     icon: '·' };
   if (idle >= VERDICT_IDLE_FLOOR)    return { kind: 'idle-critical', cls: 'act', icon: '▲' };
   const idleWorse = bIdle != null ? idle > bIdle + VERDICT_BAND : idle >= VERDICT_IDLE_HIGH_ABS;
@@ -931,15 +752,15 @@ function typicalNote(cur, base, fmt, lowerIsBetter) {
 
 // Turn the numbers into a single instruction. The whole point of the dashboard
 // is to name the ONE highest-leverage move right now, not to be admired.
-function renderVerdict(fleet, data) {
+function renderVerdict(fleet) {
   const el = document.getElementById('verdict');
   const icon = document.getElementById('verdict-icon');
   const txt = document.getElementById('verdict-text');
-  el.classList.remove('act', 'warn', 'good');
+  el.classList.remove('act', 'good');
 
   const f = fleet.last24;
   const idle = f.idleShare, conc = f.concShare;
-  const v = verdictFor(idle, conc, data.stallShare, fleet.base);
+  const v = verdictFor(idle, conc, fleet.base);
 
   if (v.cls) el.classList.add(v.cls);
   icon.textContent = v.icon;
@@ -947,9 +768,6 @@ function renderVerdict(fleet, data) {
   const idleNote = typicalNote(idle, fleet.base.idleShare, fmtPct, true);
   const concNote = typicalNote(conc, fleet.base.concShare, fmtPct, false);
   switch (v.kind) {
-    case 'bells':
-      txt.innerHTML = `<b>Permission bells stalled the fleet ${fmtPct(data.stallShare)} of the time one was pending.</b> In auto mode that's usually one recurring prompt — find it (median wait <span class="lever">${fmtLatency(data.medianLat)}</span>) and add an allow rule.`;
-      break;
     case 'quiet':
       txt.innerHTML = `Under an hour of active time in the last 24h — not enough to score the fleet yet. Start something and this fills in.`;
       break;
@@ -1218,28 +1036,13 @@ function render(data) {
   document.getElementById('stuck-tip').style.display = data.stuckTip ? '' : 'none';
 
   document.getElementById('t-working').textContent  = fmtDuration(data.totals.working);
-  document.getElementById('t-input').textContent    = fmtDuration(data.totals.input);
   document.getElementById('t-agents').textContent   = fmtDuration(data.totals.agents);
   document.getElementById('t-watching').textContent = fmtDuration(data.totals.watching);
   document.getElementById('t-idle').textContent     = fmtDuration(data.totals.idle);
 
   document.getElementById('t-sessions').textContent = data.started;
-  document.getElementById('t-latency').textContent  = fmtLatency(data.medianLat);
-  document.getElementById('t-p90-latency').textContent = fmtLatency(data.p90Lat);
-  document.getElementById('t-bells').textContent    = data.bells;
-  document.getElementById('t-stall-share').textContent = fmtPct(data.stallShare);
 }
 
-function stallTooltipLabel(trend) {
-  return (c) => {
-    const n = trend.counts[c.dataIndex];
-    // Gated days (pct null but n>0) read as "too few bells to score" rather
-    // than "no data" so the gap on the chart is explained, not mysterious.
-    if (n === 0) return 'No bells pending';
-    if (c.parsed.y == null) return `Too few bells to score · ${fmtDuration(n * BIN_SEC)} on the hook`;
-    return `${Math.round(c.parsed.y)}% stalled · ${fmtDuration(n * BIN_SEC)} on the hook`;
-  };
-}
 
 function showError(html, statusVariant) {
   const el = document.getElementById('error');
@@ -1278,9 +1081,7 @@ async function tick() {
     const fleet = computeFleet(sessions, nowSec);
     render(data);
     renderFleet(fleet, data, nowSec);
-    renderVerdict(fleet, data);
-    const stall = computeDailyStallShare(sessions, nowSec, fleet.days);
-    renderPctTrend('trend', stall.labels, stall.values, css('--accent-wait'), stallTooltipLabel(stall));
+    renderVerdict(fleet);
     clearError();
   } catch (e) {
     const isFileScheme = location.protocol === 'file:';

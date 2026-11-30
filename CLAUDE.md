@@ -23,8 +23,7 @@ state-transition logic in `tab-title.sh` or `sweep-bell-state.sh`.
   pending-input set, deferred completion notification, refresh gating,
   event log dedup (and
   event timestamp ordering), stale-state cleanup (and the sweep lock), and
-  the dashboard's fleet-idle north-star metric (and the demoted bell-stall
-  metric)
+  the dashboard's fleet-idle north-star metric
 
 ## Session start
 
@@ -58,7 +57,7 @@ After every change, verify the following in order:
    current install flow? (Architecture details don't belong there.)
 6. **Dashboard** — open `.ccg/dashboard.html` and inspect every place that
    enumerates session states (the `STATES` constant, the per-state totals
-   and bell bins in `compute()`, the busy/parked split in `fleetSegments`,
+   in `compute()`, the busy/parked split in `fleetSegments`,
    the header's right-now pills, the "Time by state" cards, the 24h
    fleet-activity datasets, the `render()` block). If the change adds
    or renames a state, every one of those must be updated; if it adds a
@@ -323,7 +322,7 @@ timeline's leading-gap trim, and `breakSecFrom`'s `fleetBreakMin` parsing
 `stripStragglers` by its `// <stripStragglers>` markers and runs it under
 Node: `end` is terminal so a post-`end` straggler or a tie-colliding synthetic
 `end` reads as ended, while a fresh `idle` reopens a resumed session; asserts
-all three per-session loops route through it), stray-working guard
+both per-session loops route through it), stray-working guard
 (a stray `working` — subagent arriving after `idle`, or `__main__` arriving
 after `end` deleted the logical-state file — must not resurrect `working`;
 the main agent's start-of-turn `working` and a real mid-turn subagent `working`

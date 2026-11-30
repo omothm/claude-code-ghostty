@@ -156,7 +156,7 @@ fi
 
 ## Optional: metrics dashboard
 
-The hooks log every state transition to `~/.claude/.ccg/events.jsonl`. A self-contained dashboard reads this log and shows how well you keep your agents busy: how much of your active time the whole fleet sat idle waiting on you, how often ≥2 sessions ran in parallel, daily agent-hours (each with a 30-day trend and a comparison to your typical day), a 24h fleet-activity timeline, plus permission-bell latency and time in each state.
+The hooks log every state transition to `~/.claude/.ccg/events.jsonl`. A self-contained dashboard reads this log and shows how well you keep your agents busy: how much of your active time the whole fleet sat idle waiting on you, how often ≥2 sessions ran in parallel, daily agent-hours (each with a 30-day trend and a comparison to your typical day), a 24h fleet-activity timeline, plus time in each state.
 
 If the SwiftBar plugin is installed, click **Open dashboard** in the menubar dropdown — it starts a local HTTP server and opens the dashboard automatically.
 
