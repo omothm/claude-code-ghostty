@@ -238,6 +238,10 @@ Claude runs in this repo, referenced from `.claude/settings.json`).
 - **`CCG_AGENTS_FRESH_SEC`** — freshness window in seconds (default `60`) for
   a background-agent transcript's mtime before `_count_live_agents` no longer
   counts it as live. See "Agents-running state".
+- **`CCG_MONITOR_MIN_AGE_SEC`** — minimum age in seconds (default `5`) for a
+  marker-less session-leader child of claude (e.g. an `exec`-launched Monitor)
+  to count as a live monitor in `_count_live_monitors`. See "Marker-less
+  monitors" in `docs/ARCHITECTURE.md`.
 - **`CCG_WORKFLOW_STALE_SEC`** — orphan cap in seconds (default `1800`) for
   a Workflow run with no result file: a run dir with no file touched for
   this long is not counted live by `_count_live_workflows` (claude died

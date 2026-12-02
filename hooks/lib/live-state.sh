@@ -35,11 +35,26 @@ _find_claude_pid() {
 
 # Count live Monitor / run_in_background children of claude PID $1. Their command lines carry the
 # `/tmp/claude-<hex>-cwd` marker. Sync Bash calls match too but exit in seconds, so an idle match is a live monitor.
+# `exec cmd` drops the marker, so also count session-leader children (stat `s`) older than
+# CCG_MONITOR_MIN_AGE_SEC (default 5) whose command isn't a hook, plugin or statusline script,
+# which claude spawns as session leaders too.
 _count_live_monitors() {
   local cpid="$1"
   [ -n "$cpid" ] || { echo 0; return; }
-  ps -axo ppid=,command= 2>/dev/null \
-    | awk -v p="$cpid" '$1 == p && /\/tmp\/claude-[0-9a-f]+-cwd/ { n++ } END { print n+0 }'
+  ps -axo ppid=,stat=,etime=,command= 2>/dev/null \
+    | awk -v p="$cpid" -v min="${CCG_MONITOR_MIN_AGE_SEC:-5}" '
+        function secs(e,  d, a, n, s) {
+          d = 0
+          if (e ~ /-/) { split(e, a, "-"); d = a[1]; e = a[2] }
+          n = split(e, a, ":")
+          s = a[n] + a[n-1] * 60
+          if (n == 3) s += a[1] * 3600
+          return s + d * 86400
+        }
+        $1 != p { next }
+        /\/tmp\/claude-[0-9a-f]+-cwd/ { n++; next }
+        $2 ~ /s/ && secs($3) >= min && !/\.claude\/(hooks|plugins)\/|statusline/ { n++ }
+        END { print n+0 }'
 }
 
 # Stopped-agent records: $CCG_STOPPED_DIR/<sid>/<agent_id>, written on SubagentStop (_record_agent_stop).

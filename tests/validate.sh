@@ -1094,18 +1094,50 @@ if [ "$ps_seen" -gt 0 ]; then
 
   # 4. idle WITHOUT a monitor → plain idle (override at a PID with no marker
   #    children; the global default CCG_CLAUDE_PID=999999 already does this,
-  #    but we make the test explicit by pointing at PID 1).
+  #    but we make the test explicit by pointing at a childless process;
+  #    PID 1 won't do, launchd has aged session-leader children).
   ISID="iA-$$"
-  _run_hook_with_cpid 1 idle "$ISID"
+  sleep 30 & NOKIDS_PID=$!
+  FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $NOKIDS_PID"
+  _run_hook_with_cpid "$NOKIDS_PID" idle "$ISID"
   line2=$(sed -n '2p' "$BELL_STATE_DIR/$ISID" 2>/dev/null)
   line3=$(sed -n '3p' "$BELL_STATE_DIR/$ISID" 2>/dev/null)
   [ "$line2" = "idle" ] && ok "no-monitor idle: line 2 = 'idle'" || ng "no-monitor idle: line 2 wrong (got '$line2')"
-  [ "$line3" = "1" ] && ok "no-monitor idle: line 3 holds claude_pid" \
-    || ng "no-monitor idle: line 3 wrong (got '$line3', expected '1')"
+  [ "$line3" = "$NOKIDS_PID" ] && ok "no-monitor idle: line 3 holds claude_pid" \
+    || ng "no-monitor idle: line 3 wrong (got '$line3', expected '$NOKIDS_PID')"
 
   last_state=$(jq -r --arg sid "$ISID" 'select(.session_id == $sid) | .state' "$CCG_EVENT_LOG" 2>/dev/null | tail -1)
   [ "$last_state" = "idle" ] && ok "no-monitor idle: event log state == 'idle'" || ng "no-monitor idle: event state wrong (got '$last_state')"
   rm -f "$BELL_STATE_DIR/$ISID"
+
+  # 4b. Marker-less monitors (`exec bash script.sh` drops the wrapper's
+  #     /tmp/claude-<hex>-cwd marker). Counted when a session-leader child
+  #     is old enough and isn't a hook/plugin/statusline script. perl setsid
+  #     makes each fake a session leader like claude's spawned children.
+  _fake_leader() { # <argv0>: backgrounds a session-leader sleep, sets FAKE_LEADER_PID
+    (exec perl -MPOSIX -e 'POSIX::setsid(); exec {"sleep"} $ARGV[0], "30"' "$1") &
+    FAKE_LEADER_PID=$!
+    FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $FAKE_LEADER_PID"
+  }
+  _count_mon() { ( . "$HOOKS_DIR/lib/live-state.sh"; CCG_MONITOR_MIN_AGE_SEC="${1:-1}" _count_live_monitors "$$" ); }
+  _base=$(_count_mon)
+  _fake_leader "_exec-mon script.sh"; _L1=$FAKE_LEADER_PID
+  _fake_leader "/x/.claude/hooks/some-hook.sh"; _L2=$FAKE_LEADER_PID
+  _fake_leader "bash /x/statusline-command.sh"; _L3=$FAKE_LEADER_PID
+  (exec -a "_plain-bg script.sh" sleep 30) &   # same pgrp as validator: not a session leader
+  FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $!"
+  sleep 2.2
+  [ "$(_count_mon)" = "$((_base + 1))" ] \
+    && ok "exec monitor: only the aged marker-less session leader is counted (hook, statusline and non-leader skipped)" \
+    || ng "exec monitor: count wrong (base=$_base got=$(_count_mon), expected $((_base + 1)))"
+  [ "$(_count_mon 3600)" = "$_base" ] \
+    && ok "exec monitor: a session leader younger than CCG_MONITOR_MIN_AGE_SEC is not counted" \
+    || ng "exec monitor: young session leader counted (base=$_base got=$(_count_mon 3600))"
+  kill "$_L1" "$_L2" "$_L3" 2>/dev/null
+  sleep 0.2
+  [ "$(_count_mon)" = "$_base" ] \
+    && ok "exec monitor: count drops back once the process exits" \
+    || ng "exec monitor: count stuck after exit (base=$_base got=$(_count_mon))"
 
   # 5. notifs mode: watching does NOT write a state file (watching is a
   #    refinement of idle, and idle is invisible in notifs mode).

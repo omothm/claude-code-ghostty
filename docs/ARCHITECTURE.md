@@ -47,8 +47,9 @@ Detection happens entirely in `tab-title.sh`'s `idle` branch:
    tab-title.sh`, so this lands in 1–2 hops. The `CCG_CLAUDE_PID` env var
    short-circuits the walk (used by the validator to point at a PID it
    owns).
-2. Run `ps -axo ppid=,command=` and awk-count immediate children of that
-   PID whose command matches `/\/tmp\/claude-[0-9a-f]+-cwd/`.
+2. Run `ps -axo ppid=,stat=,etime=,command=` and awk-count immediate children
+   of that PID whose command matches `/\/tmp\/claude-[0-9a-f]+-cwd/`, plus
+   marker-less session leaders (see below).
 3. If the count is >0, treat the effective status as `watching` for title,
    state file, and event log.
 
@@ -58,6 +59,21 @@ and re-runs the awk count, downgrading to `idle` in memory if either check
 fails. This lets a session reflect a monitor that exited *after* `Stop`
 fired — there's no hook for that transition, so polling on each plugin run
 is the only way the dropdown can stay honest.
+
+**Marker-less monitors:** claude wraps each command as `zsh -c '… eval "<cmd>"
+… && pwd -P >| /tmp/claude-XXXX-cwd'`, and the marker exists only in that
+wrapper's argv. A Monitor command that starts with `exec` replaces the wrapper,
+so the process is plain `bash script.sh` and the marker is gone. Such a child
+is still a session leader (`ps` stat contains `s`), so the count also takes
+children that are session leaders, older than `CCG_MONITOR_MIN_AGE_SEC`
+(default 5 s), and whose command is not a `.claude/hooks/`, `.claude/plugins/`
+or statusline script. **Why the filters:** claude spawns hooks and the
+statusline as session leaders too — a bare stat check made every idle session
+`watching` (the hook running the check is itself a leader child). MCP servers
+and `caffeinate` are `S+` (not leaders) and never match. **Rejected:** matching
+the child's environment (`ps -E`), which is heavier and unverified. The age
+floor means a marker-less monitor armed seconds before `Stop` shows as `idle`
+until the next sweep.
 
 **Limitation:** Sub-agent (`Task` tool) monitors are not detected — they're
 children of a *sub-agent* claude PID, not the main session's. If you need
