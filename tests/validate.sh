@@ -1124,16 +1124,17 @@ if [ "$ps_seen" -gt 0 ]; then
   _fake_leader "_exec-mon script.sh"; _L1=$FAKE_LEADER_PID
   _fake_leader "/x/.claude/hooks/some-hook.sh"; _L2=$FAKE_LEADER_PID
   _fake_leader "bash /x/statusline-command.sh"; _L3=$FAKE_LEADER_PID
+  _fake_leader "/opt/homebrew/bin/git -c core.quotepath=false fsmonitor--daemon run"; _L4=$FAKE_LEADER_PID
   (exec -a "_plain-bg script.sh" sleep 30) &   # same pgrp as validator: not a session leader
   FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $!"
   sleep 2.2
   [ "$(_count_mon)" = "$((_base + 1))" ] \
-    && ok "exec monitor: only the aged marker-less session leader is counted (hook, statusline and non-leader skipped)" \
+    && ok "exec monitor: only the aged marker-less session leader is counted (hook, statusline, git fsmonitor daemon and non-leader skipped)" \
     || ng "exec monitor: count wrong (base=$_base got=$(_count_mon), expected $((_base + 1)))"
   [ "$(_count_mon 3600)" = "$_base" ] \
     && ok "exec monitor: a session leader younger than CCG_MONITOR_MIN_AGE_SEC is not counted" \
     || ng "exec monitor: young session leader counted (base=$_base got=$(_count_mon 3600))"
-  kill "$_L1" "$_L2" "$_L3" 2>/dev/null
+  kill "$_L1" "$_L2" "$_L3" "$_L4" 2>/dev/null
   sleep 0.2
   [ "$(_count_mon)" = "$_base" ] \
     && ok "exec monitor: count drops back once the process exits" \

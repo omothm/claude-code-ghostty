@@ -36,7 +36,7 @@ _find_claude_pid() {
 # Count live Monitor / run_in_background children of claude PID $1. Their command lines carry the
 # `/tmp/claude-<hex>-cwd` marker. Sync Bash calls match too but exit in seconds, so an idle match is a live monitor.
 # `exec cmd` drops the marker, so also count session-leader children (stat `s`) older than
-# CCG_MONITOR_MIN_AGE_SEC (default 5) whose command isn't a hook, plugin or statusline script,
+# CCG_MONITOR_MIN_AGE_SEC (default 5) whose command isn't a hook, plugin, statusline script or git fsmonitor daemon,
 # which claude spawns as session leaders too.
 _count_live_monitors() {
   local cpid="$1"
@@ -53,7 +53,7 @@ _count_live_monitors() {
         }
         $1 != p { next }
         /\/tmp\/claude-[0-9a-f]+-cwd/ { n++; next }
-        $2 ~ /s/ && secs($3) >= min && !/\.claude\/(hooks|plugins)\/|statusline/ { n++ }
+        $2 ~ /s/ && secs($3) >= min && !/\.claude\/(hooks|plugins)\/|statusline|fsmonitor--daemon/ { n++ }
         END { print n+0 }'
 }
 
