@@ -67,9 +67,15 @@ so the process is plain `bash script.sh` and the marker is gone. Such a child
 is still a session leader (`ps` stat contains `s`), so the count also takes
 children that are session leaders, older than `CCG_MONITOR_MIN_AGE_SEC`
 (default 5 s), and whose command is not a `.claude/hooks/`, `.claude/plugins/`
-or statusline script. **Why the filters:** claude spawns hooks and the
-statusline as session leaders too — a bare stat check made every idle session
-`watching` (the hook running the check is itself a leader child). MCP servers
+or statusline script, or a `git fsmonitor--daemon`. **Why the filters:** claude
+spawns hooks, the statusline and its session-long git fsmonitor daemon as
+session leaders too — a bare stat check made every idle session `watching`
+(the hook running the check is itself a leader child).
+
+**Hung marker children:** a marker child older than `CCG_MONITOR_MAX_AGE_SEC`
+(default 4 h, `0` = no cap) is not counted, so a hung background command
+can't pin a session at `watching` forever. The cost is that a genuine monitor
+running past 4 h shows as `idle`. MCP servers
 and `caffeinate` are `S+` (not leaders) and never match. **Rejected:** matching
 the child's environment (`ps -E`), which is heavier and unverified. The age
 floor means a marker-less monitor armed seconds before `Stop` shows as `idle`

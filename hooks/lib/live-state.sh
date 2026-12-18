@@ -38,11 +38,12 @@ _find_claude_pid() {
 # `exec cmd` drops the marker, so also count session-leader children (stat `s`) older than
 # CCG_MONITOR_MIN_AGE_SEC (default 5) whose command isn't a hook, plugin, statusline script or git fsmonitor daemon,
 # which claude spawns as session leaders too.
+# A marker child older than CCG_MONITOR_MAX_AGE_SEC (default 14400, 0 = no cap) is a hung leftover, not a monitor.
 _count_live_monitors() {
   local cpid="$1"
   [ -n "$cpid" ] || { echo 0; return; }
   ps -axo ppid=,stat=,etime=,command= 2>/dev/null \
-    | awk -v p="$cpid" -v min="${CCG_MONITOR_MIN_AGE_SEC:-5}" '
+    | awk -v p="$cpid" -v min="${CCG_MONITOR_MIN_AGE_SEC:-5}" -v max="${CCG_MONITOR_MAX_AGE_SEC:-14400}" '
         function secs(e,  d, a, n, s) {
           d = 0
           if (e ~ /-/) { split(e, a, "-"); d = a[1]; e = a[2] }
@@ -52,7 +53,7 @@ _count_live_monitors() {
           return s + d * 86400
         }
         $1 != p { next }
-        /\/tmp\/claude-[0-9a-f]+-cwd/ { n++; next }
+        /\/tmp\/claude-[0-9a-f]+-cwd/ { if (max == 0 || secs($3) <= max) n++; next }
         $2 ~ /s/ && secs($3) >= min && !/\.claude\/(hooks|plugins)\/|statusline|fsmonitor--daemon/ { n++ }
         END { print n+0 }'
 }

@@ -1140,6 +1140,20 @@ if [ "$ps_seen" -gt 0 ]; then
     && ok "exec monitor: count drops back once the process exits" \
     || ng "exec monitor: count stuck after exit (base=$_base got=$(_count_mon))"
 
+  # 4c. A marker child older than CCG_MONITOR_MAX_AGE_SEC is a hung leftover, not a monitor.
+  _count_max() { ( . "$HOOKS_DIR/lib/live-state.sh"; CCG_MONITOR_MAX_AGE_SEC="$1" _count_live_monitors "$$" ); }
+  _mbase=$(_count_max 0); sleep 1.1; _mbase1=$(_count_max 1)
+  (exec -a "_fake-mon-old /tmp/claude-abba-cwd live" sleep 30) &
+  _M1=$!; FAKE_MONITOR_PIDS="$FAKE_MONITOR_PIDS $_M1"
+  sleep 2.2
+  [ "$(_count_max 1)" = "$_mbase1" ] \
+    && ok "marker monitor: a marker child older than CCG_MONITOR_MAX_AGE_SEC is not counted" \
+    || ng "marker monitor: over-age marker child still counted (cap=1 base=$_mbase1 got=$(_count_max 1))"
+  [ "$(_count_max 0)" = "$((_mbase + 1))" ] && [ "$(_count_max 3600)" = "$((_mbase + 1))" ] \
+    && ok "marker monitor: counted within the cap and with CCG_MONITOR_MAX_AGE_SEC=0 (no cap)" \
+    || ng "marker monitor: in-cap or no-cap count wrong (base=$_mbase cap0=$(_count_max 0) cap3600=$(_count_max 3600))"
+  kill "$_M1" 2>/dev/null
+
   # 5. notifs mode: watching does NOT write a state file (watching is a
   #    refinement of idle, and idle is invisible in notifs mode).
   : > "$BELL_CONFIG"  # empty → notifs default

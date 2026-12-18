@@ -242,6 +242,9 @@ Claude runs in this repo, referenced from `.claude/settings.json`).
   marker-less session-leader child of claude (e.g. an `exec`-launched Monitor)
   to count as a live monitor in `_count_live_monitors`. See "Marker-less
   monitors" in `docs/ARCHITECTURE.md`.
+- **`CCG_MONITOR_MAX_AGE_SEC`** — maximum age in seconds (default `14400`,
+  `0` = no cap) for a `/tmp/claude-<hex>-cwd` marker child of claude to count
+  as a live monitor; older ones are treated as hung leftovers.
 - **`CCG_WORKFLOW_STALE_SEC`** — orphan cap in seconds (default `1800`) for
   a Workflow run with no result file: a run dir with no file touched for
   this long is not counted live by `_count_live_workflows` (claude died
